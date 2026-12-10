@@ -101,6 +101,8 @@ class MainActivity : Activity() {
         engine.rtaAddr = prefs.getString("rtaAddr", "/-stat/rtasource") ?: "/-stat/rtasource"
         engine.thresholdDb = prefs.getFloat("thr", 15f)
         engine.holdMs = prefs.getFloat("hold", 1000f)
+        Mix.zoneLo = prefs.getFloat("zoneLo", -18f)
+        Mix.zoneHi = prefs.getFloat("zoneHi", -12f)
 
         buildUi()
         client.start()
@@ -141,6 +143,10 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (panelKind != 0) closePanel()
+        else if (valueBar != null) closeValueBar()
+        else if (ovStrip != null && ovTab == 4 && prefs.getBoolean("eqFull", false)) {
+            prefs.edit().putBoolean("eqFull", false).apply(); ovStrip?.let { buildOverview(it) }
+        }
         else if (ovStrip != null) closeOverview()
         else super.onBackPressed()
     }
@@ -273,6 +279,9 @@ class MainActivity : Activity() {
             mixButtons.add(b)
             mixBar.addView(b)
         }
+        val gainBtn = chip("GAIN") { if (!mixer.locked) setMode(11) }
+        mixButtons.add(gainBtn)
+        mixBar.addView(gainBtn)
         mixScroll.addView(mixBar)
         top.addView(mixScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -340,18 +349,30 @@ class MainActivity : Activity() {
 
     private fun refreshMixButtons() {
         for ((m, b) in mixButtons.withIndex()) {
+            if (m == 11) {
+                b.text = "GAIN"
+                if (Mix.gainMode) setChip(b, Color.parseColor("#FF9A2E"), Color.BLACK) else setChip(b, Color.parseColor("#3A2A18"), Color.parseColor("#FFB766"))
+                continue
+            }
             val name = when {
                 m == 0 -> ""
                 m <= 6 -> Mix.busName[m - 1]
                 else -> Mix.fxName[m - 7]
             }
             b.text = if (name.isNotBlank()) "${Mix.mixShort(m)} · $name" else Mix.mixShort(m)
-            if (m == Mix.mode) setChip(b, mixer.accentFor(m), Color.BLACK) else setChip(b, cBtn, Color.WHITE)
+            if (!Mix.gainMode && m == Mix.mode) setChip(b, mixer.accentFor(m), Color.BLACK) else setChip(b, cBtn, Color.WHITE)
         }
     }
 
     private fun setMode(m: Int) {
-        Mix.mode = m
+        if (m == 11) {
+            Mix.gainMode = true
+            Mix.mode = 0
+            toast("Modo GAIN: los faders controlan la ganancia de entrada")
+        } else {
+            Mix.gainMode = false
+            Mix.mode = m
+        }
         applyVisible()
         refreshMixButtons()
         mixer.invalidate()
@@ -868,6 +889,16 @@ class MainActivity : Activity() {
         })
         box.addView(tr)
 
+        box.addView(label("MODO GAIN · ZONA IDEAL", 13f, cGreen))
+        box.addView(label("Rango en dB donde quieres los picos de entrada al ajustar la ganancia."))
+        val zr = row()
+        val zLo = EditText(this).apply { setText(Mix.zoneLo.toInt().toString()); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED }
+        val zHi = EditText(this).apply { setText(Mix.zoneHi.toInt().toString()); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED }
+        zr.addView(label("De", 14f, Color.WHITE)); zr.addView(zLo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        zr.addView(label("a", 14f, Color.WHITE)); zr.addView(zHi, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        zr.addView(label("dB", 14f, Color.WHITE))
+        box.addView(zr)
+
         box.addView(label("MEZCLA", 13f, cGreen))
         val chk = CheckBox(this).apply {
             text = "Bloquear deslizamiento de la tira (solo pestañas)"
@@ -895,6 +926,10 @@ class MainActivity : Activity() {
                 engine.rtaOffset = offEdit.text.toString().toIntOrNull() ?: 0
                 engine.rtaAddr = addrEdit.text.toString().trim().ifBlank { "/-stat/rtasource" }
                 mixer.scrollLock = chk.isChecked
+                val lo = (zLo.text.toString().toFloatOrNull() ?: -18f).coerceIn(-60f, 0f)
+                val hi = (zHi.text.toString().toFloatOrNull() ?: -12f).coerceIn(-60f, 0f)
+                Mix.zoneLo = minOf(lo, hi); Mix.zoneHi = maxOf(lo, hi)
+                prefs.edit().putFloat("zoneLo", Mix.zoneLo).putFloat("zoneHi", Mix.zoneHi).apply()
                 prefs.edit()
                     .putInt("rtaOffset", engine.rtaOffset)
                     .putString("rtaAddr", engine.rtaAddr)
@@ -1666,6 +1701,7 @@ class MainActivity : Activity() {
     }
 
     private fun showTypeMenu(s: Strip, i: Int) {
+        if (i !in 0..3) return
         val typeNames = arrayOf("Low Cut", "Low Shelf", "PEQ (campana)", "VEQ (vintage)", "High Shelf", "High Cut")
         dlg().setTitle("Tipo de la banda ${i + 1}")
             .setItems(typeNames) { _, which ->
@@ -1710,7 +1746,8 @@ class MainActivity : Activity() {
         bar.addView(fbChip)
         val healthChip = chip("Salud") { showHealth(s) }
         bar.addView(healthChip)
-        root.addView(bar)
+        val eqFull = ovTab == 4 && prefs.getBoolean("eqFull", false)
+        if (!eqFull) root.addView(bar)
         ovFast.add {
             name.text = "${s.display}  ·  ${s.shortLabel}"
             val fb = s.fbUntil > System.currentTimeMillis() && s.fbHz > 0f
@@ -1725,7 +1762,7 @@ class MainActivity : Activity() {
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val tabRow = row()
         tabScroll.addView(tabRow)
-        root.addView(tabScroll)
+        if (!eqFull) root.addView(tabScroll)
         for (t in tabsFor(s)) {
             val c = chip(tabNames[t]) { setOvTab(t) }
             tabRow.addView(c)
@@ -1763,7 +1800,12 @@ class MainActivity : Activity() {
             else -> pageSummary(s, content)
         }
 
-        // Fader fijo del canal
+        // Fader fijo del canal (en EQ se oculta para dar espacio a la grafica)
+        if (ovTab != 4) buildFaderColumn(s, body)
+        refreshOverview()
+    }
+
+    private fun buildFaderColumn(s: Strip, body: LinearLayout) {
         val fc = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = boxBg()
@@ -1789,8 +1831,6 @@ class MainActivity : Activity() {
             setChip(solo, if (s.solo) Color.parseColor("#FFD23F") else cBtn, if (s.solo) Color.BLACK else Color.WHITE)
         }
         ovMeters.add { fader.meterDb = s.meter; fader.invalidate() }
-
-        refreshOverview()
     }
 
     // ---- Resumen
@@ -1954,34 +1994,59 @@ class MainActivity : Activity() {
     private fun pageEq(s: Strip, content: LinearLayout) {
         val b = s.base
         val isCh = s.kind == Kind.CH
+        val full = prefs.getBoolean("eqFull", false)
 
-        // Columna izquierda
+        // Columna izquierda delgada
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = boxBg()
-            setPadding(px(6), px(6), px(6), px(6))
+            setPadding(px(4), px(6), px(4), px(6))
         }
-        content.addView(left, LinearLayout.LayoutParams(px(if (isTablet) 140 else 116), ViewGroup.LayoutParams.MATCH_PARENT)
+        content.addView(left, LinearLayout.LayoutParams(px(if (isTablet) 104 else 88), ViewGroup.LayoutParams.MATCH_PARENT)
             .apply { setMargins(px(3), px(4), px(3), 0) })
-        addToggle(left, "EQ", { s.eqOn }, { v -> s.eqOn = v; sendI("$b/eq/on", if (v) 1 else 0) })
-        if (isCh) addToggle(left, "LowCut", { s.hpOn }, { v -> s.hpOn = v; sendI("$b/preamp/hpon", if (v) 1 else 0) })
+        fun small(c: TextView): View { c.textSize = 13f; c.setPadding(px(4), px(9), px(4), px(9)); return fullW(c) }
+        val eqChip = chip("EQ") { s.eqOn = !s.eqOn; sendI("$b/eq/on", if (s.eqOn) 1 else 0); refreshOverview() }
+        left.addView(small(eqChip))
+        ovFast.add { toggleChip(eqChip, s.eqOn, "EQ ON", "EQ OFF") }
+        if (isCh) {
+            val lcChip = chip("LC") { ovBand = -1; refreshOverview() }
+            left.addView(small(lcChip))
+            ovFast.add {
+                lcChip.text = if (s.hpOn) "LC ON" else "LC OFF"
+                setChip(lcChip, if (s.hpOn) Color.parseColor("#B3262B") else cBtn, Color.WHITE)
+            }
+        }
         val follow = chip("RTA") {
             rtaFollow = !rtaFollow
             if (rtaFollow) { if (!manualOn(s)) engine.startManual(s) } else if (manualOn(s)) engine.stopManual()
             refreshOverview()
         }
-        left.addView(fullW(follow))
+        left.addView(small(follow))
         ovFast.add { toggleChip(follow, manualOn(s), "RTA ✓", "RTA") }
         val ranges = floatArrayOf(16f, 12.5f, 6.5f)
-        val rangeNames = arrayOf("±15 dB", "±12 dB", "±6 dB")
-        val rangeChip = chip("±15 dB") {
-            val n = (prefs.getInt("eqRange", 0) + 1) % 3
-            prefs.edit().putInt("eqRange", n).apply()
+        val rangeNames = arrayOf("±15", "±12", "±6")
+        val rangeChip = chip("±15") {
+            prefs.edit().putInt("eqRange", (prefs.getInt("eqRange", 0) + 1) % 3).apply()
             refreshOverview()
         }
-        left.addView(fullW(rangeChip))
-        ovFast.add { rangeChip.text = rangeNames[prefs.getInt("eqRange", 0).coerceIn(0, 2)] }
-        left.addView(label("Arrastra = frec/ganancia · Pellizca = Q · Mantén = tipo · Doble toque = mover banda · ▼ arriba = tomar pico", 10.5f))
+        left.addView(small(rangeChip))
+        ovFast.add { rangeChip.text = rangeNames[prefs.getInt("eqRange", 0).coerceIn(0, 2)] + " dB" }
+        val fullChip = chip(if (full) "⤡ Salir" else "⤢ Grande") {
+            prefs.edit().putBoolean("eqFull", !full).apply()
+            buildOverview(s)
+        }
+        left.addView(small(fullChip))
+        left.addView(small(chip("?") {
+            dlg().setTitle("Gestos del EQ").setMessage(
+                "• Arrastra un punto: frecuencia y ganancia\n" +
+                    "• Pellizca con dos dedos: Q de la banda\n" +
+                    "• Mantén presionado un punto: tipo de banda\n" +
+                    "• Doble toque en un espacio: mueve ahí la banda más cercana\n" +
+                    "• Toca un ▼ arriba: la banda va a ese pico con −4 dB\n" +
+                    "• Punto rojo: LowCut (On/Off y frecuencia abajo)\n" +
+                    "• Doble toque en una perilla: barra grande para ajuste fino"
+            ).setPositiveButton("OK", null).show()
+        }))
         val ringScroll = ScrollView(this)
         val rings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ringScroll.addView(rings)
@@ -1993,14 +2058,11 @@ class MainActivity : Activity() {
             if (key != ringsKey) {
                 ringsKey = key
                 rings.removeAllViews()
-                if (on) {
-                    if (engine.manualRings.isEmpty()) rings.addView(label("Ring-out: sube el fader poco a poco.", 11f))
-                    for (hz in engine.manualRings.toList()) rings.addView(fullW(chip("✂ ${Conv.freqText(hz)}", cOrange, Color.BLACK) { cutStrip(s, hz) }))
-                }
+                if (on) for (hz in engine.manualRings.toList()) rings.addView(small(chip("✂ ${Conv.freqText(hz)}", cOrange, Color.BLACK) { cutStrip(s, hz) }))
             }
         }
 
-        // Grafica + barra de banda
+        // Grafica + barra inferior
         val center = box(content, null, 1f)
         val eq = EqView(this)
         eq.bands = s.bands
@@ -2015,7 +2077,8 @@ class MainActivity : Activity() {
         eq.onQChanged = { i -> sendF("$b/eq/${i + 1}/q", s.bands[i].q); refreshOverview() }
         eq.onLongPressBand = { i -> ovBand = i; showTypeMenu(s, i) }
         eq.onGrab = { hz ->
-            val n = ovBand
+            val n = if (ovBand < 0) 1 else ovBand
+            ovBand = n
             val bd = s.bands[n]
             if (bd.type == 0 || bd.type == 5) bd.type = 2
             bd.f = Conv.eqFreqF(hz); bd.g = Conv.eqGainF(-4f); bd.q = Conv.eqQF(4f)
@@ -2026,7 +2089,7 @@ class MainActivity : Activity() {
         }
         ovFast.add { eq.gainRange = ranges[prefs.getInt("eqRange", 0).coerceIn(0, 2)] }
         if (isCh) {
-            eq.onLowCut = { hz -> s.hpf = Conv.hpfF(hz); sendF("$b/preamp/hpf", s.hpf) }
+            eq.onLowCut = { hz -> s.hpf = Conv.hpfF(hz); sendF("$b/preamp/hpf", s.hpf); refreshOverview() }
             ovFast.add { eq.lowCutHz = Conv.hpfHz(s.hpf); eq.lowCutOn = s.hpOn }
         }
         center.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -2034,23 +2097,67 @@ class MainActivity : Activity() {
         ovFast.add { eq.selected = ovBand; eq.invalidate() }
 
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        center.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 112 else 92)))
-        bar.addView(chip("◀") { ovBand = (ovBand + 3) % 4; refreshOverview() })
-        fun band() = s.bands[ovBand]
+        center.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 108 else 88)))
+        val order = if (isCh) listOf(-1, 0, 1, 2, 3) else listOf(0, 1, 2, 3)
+        fun stepBand(dir: Int) {
+            val i = order.indexOf(ovBand).coerceAtLeast(0)
+            ovBand = order[(i + dir + order.size) % order.size]
+            refreshOverview()
+        }
+        bar.addView(chip("◀") { stepBand(-1) })
+
+        fun band() = s.bands[ovBand.coerceIn(0, 3)]
+        // Controles de banda
+        val bandCtl = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bar.addView(bandCtl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         val typeNames = arrayOf("Low Cut", "Low Shelf", "PEQ", "VEQ", "High Shelf", "High Cut")
-        val typeChip = chip("PEQ") { showTypeMenu(s, ovBand) }
-        bar.addView(typeChip)
-        ovFast.add { typeChip.text = "B${ovBand + 1} · ${typeNames.getOrElse(band().type) { "?" }} ▾" }
+        val typeChip = chip("PEQ") { if (ovBand >= 0) showTypeMenu(s, ovBand) }
+        bandCtl.addView(typeChip)
+        ovFast.add {
+            typeChip.text = "B${ovBand.coerceAtLeast(0) + 1} · ${typeNames.getOrElse(band().type) { "?" }} ▾"
+            setChip(typeChip, eqBandColor(ovBand.coerceAtLeast(0)), Color.BLACK)
+        }
         val knobs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        bar.addView(knobs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        addKnob(knobs, "Freq", { band().f }, { v -> band().f = v; sendF("$b/eq/${ovBand + 1}/f", v); eq.invalidate() },
+        bandCtl.addView(knobs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        addKnob(knobs, "Freq", { band().f }, { v -> band().f = v; sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/f", v); eq.invalidate() },
             { Conv.freqText(Conv.eqFreq(it)) }, maxStep = 0.008f)
-        addKnob(knobs, "Q", { band().q }, { v -> band().q = v; sendF("$b/eq/${ovBand + 1}/q", v); eq.invalidate() },
+        addKnob(knobs, "Q", { band().q }, { v -> band().q = v; sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/q", v); eq.invalidate() },
             { String.format("%.1f", Conv.eqQ(it)) }, maxStep = 0.015f)
-        addKnob(knobs, "Gain", { band().g }, { v -> band().g = v; sendF("$b/eq/${ovBand + 1}/g", v); eq.invalidate() },
+        addKnob(knobs, "Gain", { band().g }, { v -> band().g = v; sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/g", v); eq.invalidate() },
             { val t = band().type; if (t == 0 || t == 5) "—" else String.format("%+.1f dB", Conv.eqGain(it)) }, maxStep = 1f / 60f)
-        bar.addView(chip("▶") { ovBand = (ovBand + 1) % 4; refreshOverview() })
+        bandCtl.addView(chip("0 dB") {
+            band().g = Conv.eqGainF(0f)
+            sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/g", band().g)
+            refreshOverview()
+        })
+
+        // Controles de LowCut
+        val lcCtl = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        bar.addView(lcCtl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        if (isCh) {
+            val lcOn = chip("Off") { s.hpOn = !s.hpOn; sendI("$b/preamp/hpon", if (s.hpOn) 1 else 0); refreshOverview() }
+            lcCtl.addView(lcOn)
+            ovFast.add {
+                lcOn.text = if (s.hpOn) "LowCut ON" else "LowCut OFF"
+                setChip(lcOn, if (s.hpOn) Color.parseColor("#B3262B") else cBtn, Color.WHITE)
+            }
+            val lk = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            lcCtl.addView(lk, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+            addKnob(lk, "Lowcut", { s.hpf }, { v -> s.hpf = v; sendF("$b/preamp/hpf", v); eq.lowCutHz = Conv.hpfHz(v); eq.invalidate() },
+                { Conv.freqText(Conv.hpfHz(it)) }, maxStep = 0.015f)
+            lk.addView(View(this), LinearLayout.LayoutParams(0, 1, 1.5f))
+        }
+        ovFast.add {
+            bandCtl.visibility = if (ovBand >= 0) View.VISIBLE else View.GONE
+            lcCtl.visibility = if (ovBand < 0) View.VISIBLE else View.GONE
+        }
+        bar.addView(chip("▶") { stepBand(1) })
     }
+
+    private fun eqBandColor(i: Int) = intArrayOf(
+        Color.parseColor("#22C7C7"), Color.parseColor("#D84BD8"),
+        Color.parseColor("#E3D23A"), Color.parseColor("#FF9A2E")
+    )[i.coerceIn(0, 3)]
 
     // ---- Compresor
 

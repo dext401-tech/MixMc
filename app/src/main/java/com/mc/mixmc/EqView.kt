@@ -244,8 +244,26 @@ class EqView(ctx: Context) : View(ctx) {
         for (m in markers) { val x = xOf(m); c.drawRect(x - 1.5f * d, plot.top, x + 1.5f * d, plot.bottom, paint) }
 
         val bs = bands
+        if (bs != null && lowCutOn && lowCutHz > 0f) {
+            // Zona cortada por el LowCut, en rojo
+            val zero = plot.centerY()
+            path.reset()
+            path.moveTo(plot.left, zero)
+            var x = plot.left
+            while (x <= plot.right) {
+                val db = hpDb(hzOf(x) / lowCutHz)
+                if (db > -0.05f && x > xOf(lowCutHz)) break
+                path.lineTo(x, yOfGain(db.coerceIn(-40f, 0f)))
+                x += 2f
+            }
+            path.lineTo(x, zero)
+            path.close()
+            paint.style = Paint.Style.FILL
+            paint.color = if (selected == -1) 0x88D01818.toInt() else 0x55D01818
+            c.drawPath(path, paint)
+        }
         if (bs != null) {
-            // Campana de color de cada banda
+            // Campana de cada banda (gris fantasma si el EQ esta apagado)
             val zero = plot.centerY()
             for (i in bs.indices) {
                 val b = bs[i]
@@ -260,7 +278,8 @@ class EqView(ctx: Context) : View(ctx) {
                 path.lineTo(plot.right, zero)
                 path.close()
                 paint.style = Paint.Style.FILL
-                paint.color = (bandColors[i % bandColors.size] and 0x00FFFFFF) or (if (i == selected) 0x55000000 else 0x30000000)
+                paint.color = if (!eqOn) 0x30B0B6C2
+                else (bandColors[i % bandColors.size] and 0x00FFFFFF) or (if (i == selected) 0x55000000 else 0x30000000)
                 c.drawPath(path, paint)
             }
             // Curva total con brillo
@@ -270,7 +289,7 @@ class EqView(ctx: Context) : View(ctx) {
             while (x <= plot.right) {
                 val hz = hzOf(x)
                 var sum = 0f
-                for (b in bs) sum += bandDb(b, hz)
+                if (eqOn) for (b in bs) sum += bandDb(b, hz)
                 if (lowCutOn && lowCutHz > 0f) sum += hpDb(hz / lowCutHz)
                 val y = yOfGain(sum.coerceIn(-40f, 40f))
                 if (first) { path.moveTo(x, y); first = false } else path.lineTo(x, y)
@@ -278,10 +297,10 @@ class EqView(ctx: Context) : View(ctx) {
             }
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 8f * d
-            paint.color = ((if (eqOn) accent else Color.GRAY) and 0x00FFFFFF) or 0x30000000
+            paint.color = (accent and 0x00FFFFFF) or 0x30000000
             c.drawPath(path, paint)
             paint.strokeWidth = 2.5f * d
-            paint.color = if (eqOn) Color.parseColor("#F2F6FA") else Color.parseColor("#6A707C")
+            paint.color = Color.parseColor("#F2F6FA")
             c.drawPath(path, paint)
         }
         c.restore()
@@ -295,6 +314,7 @@ class EqView(ctx: Context) : View(ctx) {
             if (showLabels) {
                 paint.style = Paint.Style.STROKE; paint.strokeWidth = 2 * d; paint.color = Color.WHITE
                 c.drawCircle(lx, ly, 10f * d, paint)
+                if (selected == -1) { paint.strokeWidth = 3 * d; c.drawCircle(lx, ly, 16f * d, paint) }
             }
         }
 
@@ -434,6 +454,7 @@ class EqView(ctx: Context) : View(ctx) {
                     if (dist < bestD) { best = -2 }
                 }
                 dragging = best
+                if (best == -2) { selected = -1; onSelect?.invoke(-1) }
                 if (best >= 0) {
                     selected = best
                     onSelect?.invoke(best)

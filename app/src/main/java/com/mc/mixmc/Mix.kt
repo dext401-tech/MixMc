@@ -120,6 +120,10 @@ object Mix {
 
     /** 0 = LR, 1..6 = MON 1..6, 7..10 = FX 1..4 */
     var mode = 0
+    /** Modo GAIN: los faders de canal controlan la ganancia del previo. */
+    var gainMode = false
+    var zoneLo = -18f
+    var zoneHi = -12f
 
     var lrFader = 0f
     var lrOn = true
@@ -153,14 +157,17 @@ object Mix {
     }
 
     fun stripValue(s: Strip): Float =
-        if (mode == 0) s.fader else if (mode - 1 < s.sendCount()) s.sends[mode - 1] else 0f
+        if (gainMode) (if (s.kind == Kind.CH) s.gain else 0f)
+        else if (mode == 0) s.fader else if (mode - 1 < s.sendCount()) s.sends[mode - 1] else 0f
 
     fun stripAddr(s: Strip): String? =
-        if (mode == 0) "${s.base}/mix/fader"
+        if (gainMode) (if (s.kind == Kind.CH) String.format("/headamp/%02d/gain", s.num) else null)
+        else if (mode == 0) "${s.base}/mix/fader"
         else if (mode - 1 < s.sendCount()) String.format("%s/mix/%02d/level", s.base, mode)
         else null
 
     fun setStripValue(s: Strip, v: Float) {
+        if (gainMode) { if (s.kind == Kind.CH) s.gain = v; return }
         if (mode == 0) s.fader = v else if (mode - 1 < s.sendCount()) s.sends[mode - 1] = v
     }
 
