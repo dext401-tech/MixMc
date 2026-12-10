@@ -435,12 +435,24 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         return true
     }
 
+    private var lastTapKey = -99
+    private var lastTapTime = 0L
+
+    /** Doble toque en la zona del fader = 0 dB. Un toque sencillo no lo mueve. */
+    private fun faderTap(key: Int): Boolean {
+        val now = android.os.SystemClock.uptimeMillis()
+        val dbl = key == lastTapKey && now - lastTapTime < 350
+        if (dbl) { lastTapKey = -99 } else { lastTapKey = key; lastTapTime = now }
+        return dbl
+    }
+
     private fun handleTap() {
         if (onMaster) {
             when (region) {
                 0 -> app.onMasterHeaderTap()
                 1 -> app.toggleMasterMute()
                 2 -> if (Mix.mode in 1..6) app.togglePrePost()
+                3 -> if (faderTap(-1)) { app.setMaster(Conv.dbToFader(0f)); invalidate() }
             }
             return
         }
@@ -449,7 +461,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
             0 -> app.openStrip(s)
             1 -> app.toggleMute(s)
             2 -> app.toggleSolo(s)
-            3 -> {} // Tocar el fader no lo mueve (evita saltos)
+            3 -> if (faderTap(s.id * 100 + Mix.mode)) { app.setStripLevel(s, Conv.dbToFader(0f)); invalidate() }
         }
     }
 }
