@@ -1,0 +1,455 @@
+package com.mc.mixmc
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
+import android.view.View
+import android.view.ViewConfiguration
+import android.widget.OverScroller
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Tira de canales: deslizable con el dedo, ancho ajustable con pellizco,
+ * master fijo a la derecha y alertas de color en el borde de cada canal.
+ */
+class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
+    private val d = resources.displayMetrics.density
+
+    var stripW = 0f
+    var visible: List<Strip> = Mix.strips
+        set(v) { field = v; clampScroll(); invalidate() }
+    var scrollPx = 0f
+    var locked = false
+    var scrollLock = false
+
+    private val scroller = OverScroller(ctx)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val rect = RectF()
+
+    private val headerH get() = 48 * d
+    private val muteH get() = 34 * d
+    private val soloH get() = 28 * d
+    private val gap get() = 4 * d
+    private val valueH get() = 22 * d
+    private val faderTop get() = headerH + muteH + soloH + gap * 4 + 10 * d
+    private val faderBottom get() = height - valueH - 14 * d
+    private val masterW get() = max(stripW * 1.3f, 92 * d)
+    private val stripsAreaW get() = width - masterW
+
+    private val palette = intArrayOf(
+        Color.parseColor("#5A6070"), Color.parseColor("#FF4D4D"), Color.parseColor("#3DDC84"),
+        Color.parseColor("#FFD23F"), Color.parseColor("#4F8BFF"), Color.parseColor("#E056FD"),
+        Color.parseColor("#3FD6E0"), Color.parseColor("#F2F2F2")
+    )
+
+    fun accentFor(mode: Int) = when {
+        mode == 0 -> Color.parseColor("#3DDC84")
+        mode <= 6 -> Color.parseColor("#4FA3FF")
+        else -> Color.parseColor("#B07CFF")
+    }
+
+    private fun bgFor(mode: Int) = when {
+        mode == 0 -> Color.parseColor("#101A15")
+        mode <= 6 -> Color.parseColor("#0F1626")
+        else -> Color.parseColor("#1A1226")
+    }
+
+    private val scaleDet = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(det: ScaleGestureDetector): Boolean {
+            val oldW = stripW
+            stripW = (stripW * det.scaleFactor).coerceIn(40 * d, 170 * d)
+            val contentX = scrollPx + det.focusX
+            scrollPx = contentX * (stripW / oldW) - det.focusX
+            clampScroll()
+            invalidate()
+            return true
+        }
+
+        override fun onScaleEnd(det: ScaleGestureDetector) {
+            app.saveStripW(stripW / d)
+        }
+    })
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (stripW <= 0f) {
+            val saved = app.loadStripW()
+            stripW = if (saved > 0f) saved * d else {
+                val count = if (app.isTablet) 17f else 8.5f
+                ((w - 92 * d) / count).coerceIn(40 * d, 170 * d)
+            }
+        }
+        clampScroll()
+    }
+
+    private fun maxScroll() = max(0f, visible.size * stripW - stripsAreaW)
+
+    fun clampScroll() {
+        scrollPx = scrollPx.coerceIn(0f, maxScroll())
+    }
+
+    fun scrollToStrip(s: Strip) {
+        val idx = visible.indexOf(s)
+        if (idx < 0) return
+        val target = (idx * stripW).coerceIn(0f, maxScroll())
+        scroller.forceFinished(true)
+        scroller.startScroll(scrollPx.toInt(), 0, (target - scrollPx).toInt(), 0, 300)
+        postInvalidateOnAnimation()
+    }
+
+    override fun computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            scrollPx = scroller.currX.toFloat()
+            clampScroll()
+            postInvalidateOnAnimation()
+        }
+    }
+
+    private fun alertColor(s: Strip, now: Long): Int = when {
+        s.fbUntil > now -> Color.parseColor("#FF8C00")
+        s.clipUntil > now -> Color.parseColor("#FF2D2D")
+        s.warnUntil > now -> Color.parseColor("#FFD23F")
+        else -> 0
+    }
+
+    private fun alertRank(c: Int): Int = when (c) {
+        Color.parseColor("#FF8C00") -> 3
+        Color.parseColor("#FF2D2D") -> 2
+        Color.parseColor("#FFD23F") -> 1
+        else -> 0
+    }
+
+    private fun meterColor(db: Float) = when {
+        db >= -6f -> Color.parseColor("#FF3B3B")
+        db >= -18f -> Color.parseColor("#FFD23F")
+        else -> Color.parseColor("#3DDC84")
+    }
+
+    override fun onDraw(c: Canvas) {
+        val now = System.currentTimeMillis()
+        val mode = Mix.mode
+        c.drawColor(bgFor(mode))
+        val area = stripsAreaW
+        val accent = accentFor(mode)
+
+        c.save()
+        c.clipRect(0f, 0f, area, height.toFloat())
+        val first = max(0, (scrollPx / stripW).toInt())
+        val last = min(visible.size - 1, ((scrollPx + area) / stripW).toInt())
+        for (i in first..last) {
+            val s = visible[i]
+            val x0 = i * stripW - scrollPx
+            drawChannel(c, s, x0, stripW, now)
+        }
+        c.restore()
+
+        // Avisos de canales fuera de la vista
+        var leftC = 0; var rightC = 0
+        for (i in visible.indices) {
+            val s = visible[i]
+            val ac = alertColor(s, now)
+            if (ac == 0) continue
+            val x0 = i * stripW - scrollPx
+            if (x0 + stripW * 0.5f < 0f && alertRank(ac) > alertRank(leftC)) leftC = ac
+            if (x0 + stripW * 0.5f > area && alertRank(ac) > alertRank(rightC)) rightC = ac
+        }
+        if (leftC != 0) drawEdge(c, 0f, leftC, "◀")
+        if (rightC != 0) drawEdge(c, area - 10 * d, rightC, "▶")
+
+        drawMaster(c, area, masterW, accent)
+
+        if (locked) {
+            fill.color = Color.parseColor("#55000000")
+            c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
+            text.textSize = 22 * d; text.color = Color.WHITE; text.textAlign = Paint.Align.CENTER
+            c.drawText("🔒 BLOQUEADO", width / 2f, height / 2f, text)
+            text.textAlign = Paint.Align.LEFT
+        }
+    }
+
+    private fun drawEdge(c: Canvas, x: Float, color: Int, arrow: String) {
+        fill.color = color
+        c.drawRect(x, 0f, x + 10 * d, height.toFloat(), fill)
+        text.color = Color.BLACK; text.textSize = 12 * d; text.textAlign = Paint.Align.CENTER
+        c.drawText(arrow, x + 5 * d, height / 2f, text)
+        text.textAlign = Paint.Align.LEFT
+    }
+
+    private fun fit(s: String, maxW: Float): String {
+        if (text.measureText(s) <= maxW) return s
+        var t = s
+        while (t.length > 1 && text.measureText("$t…") > maxW) t = t.dropLast(1)
+        return "$t…"
+    }
+
+    private fun drawButton(c: Canvas, x0: Float, y: Float, w: Float, h: Float, label: String, bg: Int, fg: Int) {
+        rect.set(x0 + 4 * d, y, x0 + w - 4 * d, y + h)
+        fill.color = bg
+        c.drawRoundRect(rect, 6 * d, 6 * d, fill)
+        text.color = fg; text.textSize = min(12 * d, w / 5f); text.textAlign = Paint.Align.CENTER
+        c.drawText(fit(label, w - 10 * d), x0 + w / 2, y + h / 2 + text.textSize / 3, text)
+        text.textAlign = Paint.Align.LEFT
+    }
+
+    private fun drawFader(c: Canvas, x0: Float, w: Float, value: Float, meterDb: Float, accent: Int, showScale: Boolean) {
+        val top = faderTop; val bottom = faderBottom
+        val trackX = x0 + w * 0.42f
+        val meterX = x0 + w * 0.74f
+
+        // Escala
+        if (showScale) {
+            text.textSize = 9 * d; text.color = Color.parseColor("#6B7385"); text.textAlign = Paint.Align.RIGHT
+            fill.color = Color.parseColor("#2A2F3A")
+            for (db in intArrayOf(10, 5, 0, -10, -20, -30, -50)) {
+                val y = bottom - Conv.dbToFader(db.toFloat()) * (bottom - top)
+                c.drawRect(trackX - 9 * d, y - 0.5f * d, trackX + 9 * d, y + 0.5f * d, fill)
+                if (w > 70 * d) c.drawText(if (db > 0) "+$db" else "$db", trackX - 11 * d, y + 3 * d, text)
+            }
+            text.textAlign = Paint.Align.LEFT
+        }
+        // Riel
+        fill.color = Color.parseColor("#05070A")
+        rect.set(trackX - 2.5f * d, top, trackX + 2.5f * d, bottom)
+        c.drawRoundRect(rect, 2 * d, 2 * d, fill)
+        // Relleno hasta el valor
+        val vy = bottom - value * (bottom - top)
+        fill.color = (accent and 0x00FFFFFF) or 0x66000000
+        c.drawRect(trackX - 2.5f * d, vy, trackX + 2.5f * d, bottom, fill)
+
+        // Medidor
+        val mw = 5 * d
+        fill.color = Color.parseColor("#05070A")
+        c.drawRect(meterX, top, meterX + mw, bottom, fill)
+        val frac = ((meterDb + 60f) / 60f).coerceIn(0f, 1f)
+        if (frac > 0f) {
+            fill.color = meterColor(meterDb)
+            c.drawRect(meterX, bottom - frac * (bottom - top), meterX + mw, bottom, fill)
+        }
+
+        // Perilla del fader
+        val capW = min(w * 0.5f, 46 * d); val capH = 24 * d
+        rect.set(trackX - capW / 2, vy - capH / 2, trackX + capW / 2, vy + capH / 2)
+        fill.color = Color.parseColor("#D8DCE4")
+        c.drawRoundRect(rect, 4 * d, 4 * d, fill)
+        fill.color = accent
+        c.drawRect(rect.left + 3 * d, vy - 1.5f * d, rect.right - 3 * d, vy + 1.5f * d, fill)
+    }
+
+    private fun drawChannel(c: Canvas, s: Strip, x0: Float, w: Float, now: Long) {
+        val mode = Mix.mode
+        val accent = accentFor(mode)
+        // Fondo
+        fill.color = Color.parseColor("#171A21")
+        rect.set(x0 + 1.5f * d, 0f, x0 + w - 1.5f * d, height.toFloat())
+        c.drawRoundRect(rect, 6 * d, 6 * d, fill)
+
+        // Encabezado
+        val col = palette[s.color % 8]
+        fill.color = col
+        c.drawRect(x0 + 1.5f * d, 0f, x0 + w - 1.5f * d, 5 * d, fill)
+        text.color = Color.parseColor("#8A93A6"); text.textSize = 10 * d
+        c.drawText(fit(s.shortLabel, w - 8 * d), x0 + 6 * d, 18 * d, text)
+        text.color = Color.WHITE; text.textSize = min(14 * d, w / 4.5f)
+        c.drawText(fit(s.display, w - 8 * d), x0 + 6 * d, 38 * d, text)
+
+        // Mute y solo
+        val my = headerH + gap
+        drawButton(c, x0, my, w, muteH, "MUTE",
+            if (!s.on) Color.parseColor("#E53935") else Color.parseColor("#262B35"),
+            if (!s.on) Color.WHITE else Color.parseColor("#8A93A6"))
+        val sy = my + muteH + gap
+        drawButton(c, x0, sy, w, soloH, "SOLO",
+            if (s.solo) Color.parseColor("#FFD23F") else Color.parseColor("#262B35"),
+            if (s.solo) Color.BLACK else Color.parseColor("#8A93A6"))
+
+        val value = Mix.stripValue(s)
+        val canSend = Mix.stripAddr(s) != null
+        drawFader(c, x0, w, if (canSend) value else 0f, s.meter, if (s.on) accent else Color.parseColor("#777777"), true)
+
+        // Valor
+        text.color = if (canSend) Color.WHITE else Color.parseColor("#555B66")
+        text.textSize = 11 * d; text.textAlign = Paint.Align.CENTER
+        c.drawText(if (canSend) Conv.faderText(value) else "—", x0 + w / 2, height - 10 * d, text)
+        text.textAlign = Paint.Align.LEFT
+
+        // Alerta en el borde
+        val ac = alertColor(s, now)
+        if (ac != 0) {
+            stroke.color = ac
+            stroke.strokeWidth = if (alertRank(ac) >= 2) 4 * d else 2.5f * d
+            rect.set(x0 + 3 * d, 2 * d, x0 + w - 3 * d, height - 2 * d)
+            c.drawRoundRect(rect, 6 * d, 6 * d, stroke)
+        }
+        if (s.fbUntil > now && s.fbHz > 0f) {
+            val label = Conv.freqText(s.fbHz)
+            text.textSize = min(11 * d, w / 5f)
+            val tw = text.measureText(label) + 8 * d
+            val y = faderTop - 8 * d
+            rect.set(x0 + w / 2 - tw / 2, y - 14 * d, x0 + w / 2 + tw / 2, y + 2 * d)
+            fill.color = Color.parseColor("#FF8C00")
+            c.drawRoundRect(rect, 4 * d, 4 * d, fill)
+            text.color = Color.BLACK; text.textAlign = Paint.Align.CENTER
+            c.drawText(label, x0 + w / 2, y - 2 * d, text)
+            text.textAlign = Paint.Align.LEFT
+        }
+    }
+
+    private fun drawMaster(c: Canvas, x0: Float, w: Float, accent: Int) {
+        val mode = Mix.mode
+        fill.color = Color.parseColor("#0A0C10")
+        c.drawRect(x0, 0f, x0 + w, height.toFloat(), fill)
+        fill.color = (accent and 0x00FFFFFF) or 0x33000000
+        rect.set(x0 + 3 * d, 0f, x0 + w - 3 * d, height.toFloat())
+        c.drawRoundRect(rect, 6 * d, 6 * d, fill)
+        fill.color = accent
+        c.drawRect(x0 + 3 * d, 0f, x0 + w - 3 * d, 5 * d, fill)
+
+        text.color = accent; text.textSize = 10 * d
+        c.drawText("MASTER", x0 + 8 * d, 18 * d, text)
+        text.color = Color.WHITE; text.textSize = 13 * d
+        val label = when {
+            mode == 0 -> "LR"
+            mode <= 6 -> Mix.busName[mode - 1].ifBlank { "MON $mode" }
+            else -> Mix.fxName[mode - 7].ifBlank { "FX ${mode - 6}" }
+        }
+        c.drawText(fit(label, w - 12 * d), x0 + 8 * d, 38 * d, text)
+
+        val on = Mix.masterOn()
+        drawButton(c, x0, headerH + gap, w, muteH, "MUTE",
+            if (!on) Color.parseColor("#E53935") else Color.parseColor("#262B35"),
+            if (!on) Color.WHITE else Color.parseColor("#8A93A6"))
+        if (mode in 1..6) {
+            val tap = Mix.busTap[mode - 1]
+            val lbl = when (tap) { 3 -> "PRE"; 4 -> "POST"; else -> "TAP $tap" }
+            drawButton(c, x0, headerH + gap * 2 + muteH, w, soloH, lbl, Color.parseColor("#2E3A55"), Color.WHITE)
+        }
+        val v = Mix.masterValue()
+        drawFader(c, x0, w, v, Mix.masterMeter(), accent, true)
+        text.color = Color.WHITE; text.textSize = 12 * d; text.textAlign = Paint.Align.CENTER
+        c.drawText(Conv.faderText(v), x0 + w / 2, height - 10 * d, text)
+        text.textAlign = Paint.Align.LEFT
+    }
+
+    // ---------------- Toque ----------------
+
+    private val NONE = 0; private val PENDING = 1; private val SCROLL = 2; private val FADER = 3
+    private var tMode = NONE
+    private var downX = 0f; private var downY = 0f; private var lastX = 0f; private var anchorY = 0f
+    private var target: Strip? = null
+    private var onMaster = false
+    private var region = 0
+    private var startVal = 0f
+    private var multi = false
+    private var velocity: VelocityTracker? = null
+    private val slop = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
+
+    private fun regionAt(y: Float): Int = when {
+        y < headerH -> 0
+        y < headerH + gap + muteH -> 1
+        y < headerH + gap * 2 + muteH + soloH -> 2
+        else -> 3
+    }
+
+    private fun stripAt(x: Float): Strip? {
+        if (stripW <= 0f) return null
+        val idx = ((x + scrollPx) / stripW).toInt()
+        return visible.getOrNull(idx)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (locked) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) app.toast("Pantalla bloqueada 🔒")
+            return true
+        }
+        scaleDet.onTouchEvent(e)
+        if (e.pointerCount > 1) {
+            multi = true
+            tMode = NONE
+            return true
+        }
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                scroller.forceFinished(true)
+                multi = false
+                downX = e.x; downY = e.y; lastX = e.x
+                velocity?.recycle()
+                velocity = VelocityTracker.obtain().also { it.addMovement(e) }
+                onMaster = e.x >= stripsAreaW
+                target = if (onMaster) null else stripAt(e.x)
+                region = regionAt(e.y)
+                tMode = PENDING
+                startVal = if (onMaster) Mix.masterValue() else target?.let { Mix.stripValue(it) } ?: 0f
+            }
+            MotionEvent.ACTION_MOVE -> {
+                velocity?.addMovement(e)
+                if (multi) return true
+                val dx = e.x - downX; val dy = e.y - downY
+                if (tMode == PENDING) {
+                    if (region == 3 && abs(dy) > slop && abs(dy) > abs(dx) && (onMaster || target != null)) {
+                        tMode = FADER; anchorY = e.y
+                    } else if (!onMaster && !scrollLock && abs(dx) > slop && abs(dx) > abs(dy)) {
+                        tMode = SCROLL
+                    }
+                }
+                when (tMode) {
+                    SCROLL -> {
+                        scrollPx -= (e.x - lastX)
+                        clampScroll()
+                        invalidate()
+                    }
+                    FADER -> {
+                        val range = max(1f, faderBottom - faderTop)
+                        val v = (startVal + (anchorY - e.y) / range).coerceIn(0f, 1f)
+                        if (onMaster) app.setMaster(v) else target?.let { app.setStripLevel(it, v) }
+                        invalidate()
+                    }
+                }
+                lastX = e.x
+            }
+            MotionEvent.ACTION_UP -> {
+                if (tMode == PENDING && !multi) handleTap()
+                if (tMode == SCROLL) {
+                    velocity?.let {
+                        it.computeCurrentVelocity(1000)
+                        scroller.fling(scrollPx.toInt(), 0, (-it.xVelocity).toInt(), 0, 0, maxScroll().toInt(), 0, 0)
+                        postInvalidateOnAnimation()
+                    }
+                }
+                velocity?.recycle(); velocity = null
+                tMode = NONE
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                velocity?.recycle(); velocity = null
+                tMode = NONE
+            }
+        }
+        return true
+    }
+
+    private fun handleTap() {
+        if (onMaster) {
+            when (region) {
+                0 -> app.onMasterHeaderTap()
+                1 -> app.toggleMasterMute()
+                2 -> if (Mix.mode in 1..6) app.togglePrePost()
+            }
+            return
+        }
+        val s = target ?: return
+        when (region) {
+            0 -> app.openStrip(s)
+            1 -> app.toggleMute(s)
+            2 -> app.toggleSolo(s)
+            3 -> {} // Tocar el fader no lo mueve (evita saltos)
+        }
+    }
+}

@@ -1,0 +1,1337 @@
+package com.mc.mixmc
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.SharedPreferences
+import android.net.Uri
+import android.provider.Settings
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.net.InetAddress
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.pow
+
+class MainActivity : Activity() {
+
+    lateinit var client: XAirClient
+    lateinit var engine: FeedbackEngine
+    lateinit var mixer: MixerView
+
+    private val ui = Handler(Looper.getMainLooper())
+    private lateinit var prefs: SharedPreferences
+
+    val isTablet: Boolean get() = resources.configuration.smallestScreenWidthDp >= 600
+    private val dp: Float get() = resources.displayMetrics.density
+    private fun px(v: Int) = (v * dp).toInt()
+
+    private val cBtn = Color.parseColor("#262B35")
+    private val cSel = Color.parseColor("#3A4150")
+    private val cMuted = Color.parseColor("#8A93A6")
+    private val cOrange = Color.parseColor("#FF8C00")
+    private val cRed = Color.parseColor("#FF3B3B")
+    private val cGreen = Color.parseColor("#3DDC84")
+
+    private lateinit var statusView: TextView
+    private val mixButtons = ArrayList<TextView>()
+    private lateinit var tabBar: LinearLayout
+    private lateinit var lockBtn: TextView
+    private lateinit var panel: FrameLayout
+    private lateinit var panelContent: LinearLayout
+    private lateinit var banner: TextView
+
+    private var panelKind = 0 // 0 nada, 1 canal, 2 diagnostico
+    private var panelStrip: Strip? = null
+    private var panelEq: EqView? = null
+    private val fast = ArrayList<() -> Unit>()
+    private val slow = ArrayList<() -> Unit>()
+
+    private var wasConnected = false
+    private var consoleName = ""
+    private var lastMeterTime = 0L
+    private var refreshPending = false
+    private var tickCount = 0
+    private val found = LinkedHashMap<String, String>()
+    private var onFoundChanged: (() -> Unit)? = null
+
+    data class Tab(val name: String, val ids: List<Int>?, val scrollTo: Int, val custom: Boolean)
+
+    private val tabs = ArrayList<Tab>()
+    private var currentTab = 0
+    private val tabViews = ArrayList<TextView>()
+
+    // ---------------------------------------------------------------- Ciclo de vida
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        prefs = getSharedPreferences("mixmc", MODE_PRIVATE)
+
+        client = XAirClient { m, addr -> ui.post { onOsc(m, addr) } }
+        engine = FeedbackEngine(client) { e -> onFeedback(e) }
+        engine.rtaOffset = prefs.getInt("rtaOffset", 0)
+        engine.rtaAddr = prefs.getString("rtaAddr", "/-stat/rtasource") ?: "/-stat/rtasource"
+        engine.thresholdDb = prefs.getFloat("thr", 15f)
+        engine.holdMs = prefs.getFloat("hold", 1000f)
+
+        buildUi()
+        client.start()
+        engine.applyConfig()
+
+        val ip = prefs.getString("ip", null)
+        if (ip != null) {
+            connect(ip)
+        } else {
+            discover()
+            ui.postDelayed({
+                if (client.host == null) {
+                    if (found.size == 1) connect(found.keys.first()) else showConnectDialog()
+                }
+            }, 1500)
+        }
+        ui.post(ticker)
+        ui.postDelayed({ checkUpdate(true) }, 4000)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val f = pendingInstall
+        if (f != null && f.exists() && canInstall()) { pendingInstall = null; askInstall(f, pendingBuild) }
+    }
+
+    override fun onDestroy() {
+        ui.removeCallbacksAndMessages(null)
+        client.stop()
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideBars()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (panelKind != 0) closePanel() else super.onBackPressed()
+    }
+
+    private fun hideBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.systemBars())
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                or View.SYSTEM_UI_FLAG_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE)
+        }
+    }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            val now = System.currentTimeMillis()
+            engine.tick(now)
+            tickCount++
+            if (tickCount % 5 == 0) {
+                updateStatus()
+                updateTabAlerts()
+                if (panelKind != 0) refreshPanel(tickCount % 10 == 0)
+            }
+            ui.postDelayed(this, 100)
+        }
+    }
+
+    // ---------------------------------------------------------------- Helpers de UI
+
+    private fun roundBg(color: Int, radiusDp: Int = 8): GradientDrawable =
+        GradientDrawable().apply { setColor(color); cornerRadius = radiusDp * dp }
+
+    fun chip(text: String, bg: Int = cBtn, fg: Int = Color.WHITE, onClick: (() -> Unit)? = null): TextView {
+        val tv = TextView(this)
+        tv.text = text
+        tv.setTextColor(fg)
+        tv.textSize = 14f
+        tv.gravity = Gravity.CENTER
+        tv.setPadding(px(12), px(8), px(12), px(8))
+        tv.background = roundBg(bg)
+        tv.setSingleLine(true)
+        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        lp.setMargins(px(3), px(3), px(3), px(3))
+        tv.layoutParams = lp
+        if (onClick != null) tv.setOnClickListener { onClick() }
+        return tv
+    }
+
+    private fun setChip(tv: TextView, bg: Int, fg: Int) {
+        tv.background = roundBg(bg)
+        tv.setTextColor(fg)
+    }
+
+    private fun label(text: String, size: Float = 13f, color: Int = cMuted): TextView =
+        TextView(this).apply {
+            this.text = text; textSize = size; setTextColor(color)
+            setPadding(px(4), px(4), px(4), px(4))
+        }
+
+    private fun section(title: String): TextView {
+        val t = TextView(this)
+        t.text = title
+        t.textSize = 15f
+        t.setTypeface(null, Typeface.BOLD)
+        t.setTextColor(mixer.accentFor(Mix.mode))
+        t.setPadding(px(4), px(16), px(4), px(4))
+        panelContent.addView(t)
+        return t
+    }
+
+    private fun row(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+
+    private fun valueBox(): TextView = TextView(this).apply {
+        textSize = 15f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+        minWidth = px(96)
+        setPadding(px(6), px(4), px(6), px(4))
+    }
+
+    private fun dlg() = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+
+    fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    /** Fila: etiqueta, botones de paso y valor. */
+    private fun stepper(title: String, value: () -> String, steps: List<Pair<String, () -> Unit>>, parent: LinearLayout = panelContent) {
+        val r = row()
+        r.addView(label(title, 14f, Color.WHITE), LinearLayout.LayoutParams(px(110), ViewGroup.LayoutParams.WRAP_CONTENT))
+        val half = steps.size / 2
+        val v = valueBox()
+        for ((i, s) in steps.withIndex()) {
+            if (i == half) r.addView(v)
+            r.addView(chip(s.first) { s.second(); refreshPanel(false) })
+        }
+        if (steps.size == half) r.addView(v)
+        v.text = value()
+        fast.add { v.text = value() }
+        parent.addView(r)
+    }
+
+    // ---------------------------------------------------------------- Construccion de la pantalla
+
+    private fun buildUi() {
+        val root = FrameLayout(this)
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val top = row().apply { setPadding(px(4), px(2), px(4), 0) }
+        statusView = chip("● Conectar") { showConnectDialog() }
+        top.addView(statusView)
+
+        val mixScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val mixBar = row()
+        for (m in 0..10) {
+            val b = chip(Mix.mixShort(m)) { if (!mixer.locked) setMode(m) }
+            if (m > 0) b.setOnLongClickListener { if (!mixer.locked) renameMix(m); true }
+            mixButtons.add(b)
+            mixBar.addView(b)
+        }
+        mixScroll.addView(mixBar)
+        top.addView(mixScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        lockBtn = chip("🔓") { toggleLock() }
+        top.addView(lockBtn)
+        top.addView(chip("🩺 Diagnóstico") { openDiag() })
+        top.addView(chip("⚙") { showSettings() })
+        col.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        tabBar = row().apply { setPadding(px(4), 0, px(4), px(2)) }
+        tabScroll.addView(tabBar)
+        col.addView(tabScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        mixer = MixerView(this, this)
+        mixer.scrollLock = prefs.getBoolean("scrollLock", false)
+        col.addView(mixer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        panel = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#F5101318"))
+            elevation = 12 * dp
+            isClickable = true
+        }
+        val sv = ScrollView(this)
+        panelContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(14), px(10), px(14), px(30))
+        }
+        sv.addView(panelContent)
+        panel.addView(sv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val pw = if (isTablet) (resources.displayMetrics.widthPixels * 0.5f).toInt() else ViewGroup.LayoutParams.MATCH_PARENT
+        root.addView(panel, FrameLayout.LayoutParams(pw, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
+
+        banner = TextView(this).apply {
+            visibility = View.GONE
+            setTextColor(Color.BLACK)
+            textSize = 15f
+            setTypeface(null, Typeface.BOLD)
+            background = roundBg(cOrange, 10)
+            setPadding(px(16), px(10), px(16), px(10))
+            elevation = 16 * dp
+            setOnClickListener {
+                val s = tag as? Strip
+                visibility = View.GONE
+                if (s != null) { revealStrip(s); openStrip(s) }
+            }
+        }
+        root.addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(56) })
+
+        setContentView(root)
+        loadTabs()
+        rebuildTabs()
+        refreshMixButtons()
+    }
+
+    private fun refreshMixButtons() {
+        for ((m, b) in mixButtons.withIndex()) {
+            val name = when {
+                m == 0 -> ""
+                m <= 6 -> Mix.busName[m - 1]
+                else -> Mix.fxName[m - 7]
+            }
+            b.text = if (name.isNotBlank()) "${Mix.mixShort(m)} · $name" else Mix.mixShort(m)
+            if (m == Mix.mode) setChip(b, mixer.accentFor(m), Color.BLACK) else setChip(b, cBtn, Color.WHITE)
+        }
+    }
+
+    private fun setMode(m: Int) {
+        Mix.mode = m
+        applyVisible()
+        refreshMixButtons()
+        mixer.invalidate()
+        if (panelKind == 1) panelStrip?.let { buildStripPanel(it) }
+    }
+
+    private fun toggleLock() {
+        mixer.locked = !mixer.locked
+        lockBtn.text = if (mixer.locked) "🔒" else "🔓"
+        setChip(lockBtn, if (mixer.locked) cRed else cBtn, Color.WHITE)
+        mixer.invalidate()
+    }
+
+    private fun renameMix(m: Int) {
+        val cur = if (m <= 6) Mix.busName[m - 1] else Mix.fxName[m - 7]
+        val et = EditText(this).apply { setText(cur); setSingleLine(); hint = "Ej. Voz, Acordeón, Bata" }
+        dlg().setTitle("Nombre de ${Mix.mixShort(m)}")
+            .setView(et)
+            .setPositiveButton("Guardar") { _, _ ->
+                val n = et.text.toString().trim().take(12)
+                if (m <= 6) { Mix.busName[m - 1] = n; sendS("/bus/$m/config/name", n) }
+                else { Mix.fxName[m - 7] = n; sendS("/fxsend/${m - 6}/config/name", n) }
+                refreshMixButtons(); mixer.invalidate()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // ---------------------------------------------------------------- Pestañas
+
+    private fun tabStripIds(t: Tab): List<Int> = when {
+        t.ids != null -> t.ids
+        t.name == "1-8" -> (0..7).toList()
+        t.name == "9-16" -> (8..15).toList()
+        t.name == "Aux/FX" -> (16..20).toList()
+        else -> (0..20).toList()
+    }
+
+    private fun loadTabs() {
+        tabs.clear()
+        tabs.add(Tab("Todos", null, -1, false))
+        tabs.add(Tab("1-8", null, 0, false))
+        tabs.add(Tab("9-16", null, 8, false))
+        tabs.add(Tab("Aux/FX", null, 16, false))
+        val raw = prefs.getString("tabs", "") ?: ""
+        for (line in raw.split("\n")) {
+            val parts = line.split("|")
+            if (parts.size != 2 || parts[0].isBlank()) continue
+            val ids = parts[1].split(",").mapNotNull { it.trim().toIntOrNull() }.filter { it in 0..20 }
+            if (ids.isNotEmpty()) tabs.add(Tab(parts[0], ids, -1, true))
+        }
+    }
+
+    private fun saveTabs() {
+        val raw = tabs.filter { it.custom }.joinToString("\n") { t -> t.name + "|" + (t.ids ?: emptyList()).joinToString(",") }
+        prefs.edit().putString("tabs", raw).apply()
+    }
+
+    private fun rebuildTabs() {
+        tabBar.removeAllViews()
+        tabViews.clear()
+        for ((i, t) in tabs.withIndex()) {
+            val v = chip(t.name) { selectTab(i) }
+            if (t.custom) v.setOnLongClickListener { editTabMenu(i); true }
+            tabBar.addView(v)
+            tabViews.add(v)
+        }
+        tabBar.addView(chip("+ Pestaña", Color.parseColor("#1C2029"), cMuted) { newTab() })
+        if (currentTab >= tabs.size) currentTab = 0
+        styleTabs()
+        applyVisible()
+    }
+
+    private fun styleTabs() {
+        for ((i, v) in tabViews.withIndex()) {
+            v.background = roundBg(if (i == currentTab) cSel else Color.parseColor("#1C2029"))
+        }
+        updateTabAlerts()
+    }
+
+    private fun updateTabAlerts() {
+        val now = System.currentTimeMillis()
+        for ((i, t) in tabs.withIndex()) {
+            val v = tabViews.getOrNull(i) ?: continue
+            var rank = 0
+            for (id in tabStripIds(t)) {
+                val s = Mix.strips.getOrNull(id) ?: continue
+                if (s.fbUntil > now) rank = max(rank, 3)
+                else if (s.clipUntil > now) rank = max(rank, 2)
+            }
+            v.setTextColor(when (rank) { 3 -> cOrange; 2 -> cRed; else -> if (i == currentTab) Color.WHITE else cMuted })
+        }
+    }
+
+    private fun applyVisible() {
+        val ids = tabs.getOrNull(currentTab)?.ids
+        var list: List<Strip> = if (ids != null) ids.mapNotNull { Mix.strips.getOrNull(it) } else Mix.strips
+        if (Mix.mode >= 7) list = list.filter { it.kind != Kind.FXR }
+        mixer.visible = list
+    }
+
+    private fun selectTab(i: Int) {
+        currentTab = i
+        applyVisible()
+        val t = tabs[i]
+        if (t.custom) mixer.scrollPx = 0f
+        else if (t.scrollTo >= 0) mixer.scrollToStrip(Mix.strips[t.scrollTo])
+        styleTabs()
+        mixer.invalidate()
+    }
+
+    /** Muestra un canal aunque este fuera de la pestaña actual. */
+    private fun revealStrip(s: Strip) {
+        if (!mixer.visible.contains(s)) { currentTab = 0; applyVisible(); styleTabs() }
+        mixer.scrollToStrip(s)
+    }
+
+    private fun stripNames(): Array<String> =
+        Mix.strips.map { "${it.shortLabel}  ·  ${it.display}" }.toTypedArray()
+
+    private fun pickStrips(title: String, initial: List<Int>, done: (List<Int>) -> Unit) {
+        val checked = BooleanArray(Mix.strips.size) { initial.contains(it) }
+        dlg().setTitle(title)
+            .setMultiChoiceItems(stripNames(), checked) { _, which, isChecked -> checked[which] = isChecked }
+            .setPositiveButton("Listo") { _, _ ->
+                val ids = checked.indices.filter { checked[it] }
+                if (ids.isEmpty()) toast("Escoge al menos un canal") else done(ids)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun askName(title: String, cur: String, done: (String) -> Unit) {
+        val et = EditText(this).apply { setText(cur); setSingleLine(); hint = "Ej. Voces, Norteño" }
+        dlg().setTitle(title).setView(et)
+            .setPositiveButton("Siguiente") { _, _ ->
+                val n = et.text.toString().replace("|", " ").replace("\n", " ").trim().take(16)
+                if (n.isBlank()) toast("Ponle nombre") else done(n)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun newTab() {
+        askName("Nueva pestaña", "") { name ->
+            pickStrips("Canales de \"$name\"", emptyList()) { ids ->
+                tabs.add(Tab(name, ids, -1, true))
+                saveTabs(); rebuildTabs(); selectTab(tabs.size - 1)
+            }
+        }
+    }
+
+    private fun editTabMenu(i: Int) {
+        val t = tabs[i]
+        dlg().setTitle(t.name)
+            .setItems(arrayOf("Editar canales", "Renombrar", "Borrar pestaña")) { _, which ->
+                when (which) {
+                    0 -> pickStrips("Canales de \"${t.name}\"", t.ids ?: emptyList()) { ids ->
+                        tabs[i] = t.copy(ids = ids); saveTabs(); rebuildTabs(); selectTab(i)
+                    }
+                    1 -> askName("Renombrar", t.name) { n -> tabs[i] = t.copy(name = n); saveTabs(); rebuildTabs() }
+                    2 -> { tabs.removeAt(i); currentTab = 0; saveTabs(); rebuildTabs(); selectTab(0) }
+                }
+            }
+            .show()
+    }
+
+    // ---------------------------------------------------------------- Envio de valores
+
+    private fun sendF(addr: String, v: Float) { Mix.cache[addr] = v; client.send(addr, v) }
+    private fun sendI(addr: String, v: Int) { Mix.cache[addr] = v; client.send(addr, v) }
+    private fun sendS(addr: String, v: String) { Mix.cache[addr] = v; client.send(addr, v) }
+
+    fun setStripLevel(s: Strip, v: Float) {
+        val a = Mix.stripAddr(s) ?: return
+        Mix.setStripValue(s, v)
+        sendF(a, v)
+    }
+
+    fun setMaster(v: Float) {
+        Mix.setMasterValue(v)
+        sendF(Mix.masterAddr(), v)
+    }
+
+    fun toggleMute(s: Strip) {
+        s.on = !s.on
+        sendI("${s.base}/mix/on", if (s.on) 1 else 0)
+        mixer.invalidate()
+    }
+
+    fun toggleSolo(s: Strip) {
+        s.solo = !s.solo
+        client.send(String.format("/-stat/solosw/%02d", s.soloIdx), if (s.solo) 1 else 0)
+        mixer.invalidate()
+    }
+
+    fun toggleMasterMute() {
+        val n = !Mix.masterOn()
+        Mix.setMasterOn(n)
+        sendI(Mix.masterOnAddr(), if (n) 1 else 0)
+        mixer.invalidate()
+    }
+
+    fun togglePrePost() {
+        val m = Mix.mode
+        if (m !in 1..6) return
+        val nv = if (Mix.busTap[m - 1] == 3) 4 else 3
+        dlg().setTitle("${Mix.mixShort(m)}: cambiar a ${if (nv == 3) "PRE" else "POST"} fader")
+            .setMessage("Se cambia el punto de envío de todos los canales a este monitor.")
+            .setPositiveButton("Cambiar") { _, _ ->
+                Mix.busTap[m - 1] = nv
+                for (s in Mix.strips) if (s.kind != Kind.FXR) sendI(String.format("%s/mix/%02d/tap", s.base, m), nv)
+                mixer.invalidate()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    fun onMasterHeaderTap() {
+        if (Mix.mode in 1..10) renameMix(Mix.mode)
+    }
+
+    fun saveStripW(v: Float) = prefs.edit().putFloat(if (isTablet) "stripW_t" else "stripW_p", v).apply()
+    fun loadStripW(): Float = prefs.getFloat(if (isTablet) "stripW_t" else "stripW_p", 0f)
+
+    /** Corte angosto sugerido. Usa una banda libre (sin tocar LCut/HCut) o hace mas profundo un corte que ya este ahi. */
+    private fun applyCut(base: String, bands: Array<Band>, hz: Float, label: String): String? {
+        var target = -1
+        var deepen = false
+        for (i in bands.indices) {
+            val b = bands[i]
+            if ((b.type == 2 || b.type == 3) && abs(ln(Conv.eqFreq(b.f) / hz)) < 0.12f && Conv.eqGain(b.g) < -0.5f) {
+                target = i; deepen = true; break
+            }
+        }
+        if (target < 0) {
+            val order = if (bands.size == 4) intArrayOf(1, 2, 0, 3) else intArrayOf(1, 2, 3, 4, 0, 5)
+            for (i in order) {
+                val b = bands[i]
+                if (b.type in 1..4 && abs(Conv.eqGain(b.g)) < 0.6f) { target = i; break }
+            }
+        }
+        if (target < 0) return null
+        val b = bands[target]
+        val newDb = if (deepen) max(-15f, Conv.eqGain(b.g) - 3f) else -4f
+        b.type = 2
+        if (!deepen) { b.f = Conv.eqFreqF(hz); b.q = Conv.eqQF(8f) }
+        b.g = Conv.eqGainF(newDb)
+        val n = target + 1
+        sendI("$base/eq/$n/type", 2)
+        sendF("$base/eq/$n/f", b.f)
+        sendF("$base/eq/$n/q", b.q)
+        sendF("$base/eq/$n/g", b.g)
+        sendI("$base/eq/on", 1)
+        return "$label: banda $n en ${Conv.freqText(Conv.eqFreq(b.f))}, ${String.format("%.1f", newDb)} dB"
+    }
+
+    private fun cutStrip(s: Strip, hz: Float) {
+        val msg = applyCut(s.base, s.bands, hz, s.display)
+        if (msg == null) toast("${s.display}: no hay banda libre de EQ, ajústalo a mano")
+        else { s.eqOn = true; toast(msg) }
+        refreshPanel(true)
+    }
+
+    private fun cutBus(m: Int, hz: Float) {
+        val msg = applyCut("/bus/$m", Mix.busBands[m - 1], hz, Mix.mixShort(m))
+        toast(msg ?: "${Mix.mixShort(m)}: no hay banda libre de EQ, ajústalo a mano")
+        refreshPanel(true)
+    }
+
+    // ---------------------------------------------------------------- OSC entrante
+
+    private fun onOsc(m: OscMessage, addr: InetAddress) {
+        if (m.address == "/xinfo") {
+            val ip = addr.hostAddress ?: return
+            val name = (m.args.getOrNull(1) as? String) ?: "XR"
+            val model = (m.args.getOrNull(2) as? String) ?: ""
+            found[ip] = "$name $model".trim()
+            if (ip == client.host?.hostAddress) consoleName = name
+            onFoundChanged?.invoke()
+            return
+        }
+        val changed = Mix.handle(m)
+        when (m.address) {
+            "/meters/1" -> {
+                val now = System.currentTimeMillis()
+                val dt = if (lastMeterTime == 0L) 50L else (now - lastMeterTime).coerceIn(10L, 500L)
+                lastMeterTime = now
+                Mix.updateAlerts(now, dt)
+                mixer.invalidate()
+            }
+            "/meters/4" -> {
+                engine.onRta(Mix.rta, System.currentTimeMillis())
+                updatePanelRta()
+            }
+            else -> if (changed) scheduleRefresh()
+        }
+    }
+
+    private fun scheduleRefresh() {
+        if (refreshPending) return
+        refreshPending = true
+        ui.postDelayed({
+            refreshPending = false
+            refreshMixButtons()
+            mixer.invalidate()
+            if (panelKind != 0) refreshPanel(false)
+        }, 120)
+    }
+
+    private fun updateStatus() {
+        val c = client.connected
+        if (c && !wasConnected) onConnected()
+        wasConnected = c
+        when {
+            c -> { statusView.text = "● ${consoleName.ifBlank { "XR18" }}"; statusView.setTextColor(cGreen) }
+            client.host != null -> { statusView.text = "● Sin conexión"; statusView.setTextColor(cRed) }
+            else -> { statusView.text = "● Conectar"; statusView.setTextColor(cMuted) }
+        }
+    }
+
+    private fun onConnected() {
+        client.queryBatch(Mix.syncList())
+        engine.applyConfig()
+        toast("Conectado a la consola")
+        // Respaldo automatico al conectar (para regresar si algo sale mal)
+        ui.postDelayed({ saveBackup("respaldo_conexion.txt", silent = true) }, 8000)
+    }
+
+    // ---------------------------------------------------------------- Conexion
+
+    private fun subnetBroadcast(): InetAddress? = try {
+        @Suppress("DEPRECATION")
+        val dh = (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager).dhcpInfo
+        if (dh == null || dh.ipAddress == 0) null else {
+            val bc = (dh.ipAddress and dh.netmask) or dh.netmask.inv()
+            InetAddress.getByAddress(ByteArray(4) { ((bc shr (it * 8)) and 0xFF).toByte() })
+        }
+    } catch (e: Exception) { null }
+
+    private fun discover() {
+        found.clear()
+        client.discover(subnetBroadcast())
+    }
+
+    private fun connect(ip: String) {
+        try {
+            client.host = InetAddress.getByName(ip)
+        } catch (e: Exception) {
+            toast("IP no válida"); return
+        }
+        prefs.edit().putString("ip", ip).apply()
+        consoleName = found[ip]?.substringBefore(" ") ?: ""
+        wasConnected = false
+        client.refreshNow()
+        client.send("/xinfo")
+    }
+
+    private fun showConnectDialog() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(18), px(8), px(18), px(4)) }
+        val info = label("Buscando consolas…", 14f, Color.WHITE)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val ipEdit = EditText(this).apply {
+            setText(prefs.getString("ip", "192.168.1.1"))
+            inputType = InputType.TYPE_CLASS_PHONE
+            hint = "IP de la consola"
+        }
+        box.addView(info); box.addView(list)
+        box.addView(label("O escribe la IP a mano (por WiFi propio de la XR18 suele ser 192.168.1.1):"))
+        box.addView(ipEdit)
+        val d = dlg().setTitle("Conectar a la XR18").setView(box)
+            .setPositiveButton("Conectar") { _, _ -> connect(ipEdit.text.toString().trim()) }
+            .setNeutralButton("Buscar otra vez", null)
+            .setNegativeButton("Cerrar", null)
+            .create()
+        val fill = {
+            list.removeAllViews()
+            if (found.isEmpty()) {
+                info.text = "Buscando… conéctate al WiFi de la consola o al mismo router."
+            } else {
+                info.text = "Consolas encontradas (toca para conectar):"
+                for ((ip, name) in found) list.addView(chip("$name   ·   $ip", cSel) { connect(ip); d.dismiss() })
+            }
+        }
+        onFoundChanged = { fill() }
+        d.setOnDismissListener { onFoundChanged = null }
+        d.show()
+        d.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { discover(); fill() }
+        discover(); fill()
+    }
+
+    // ---------------------------------------------------------------- Actualizaciones
+
+    private var pendingInstall: File? = null
+    private var pendingBuild = 0
+    private var updating = false
+
+    private fun canInstall(): Boolean = packageManager.canRequestPackageInstalls()
+
+    private fun checkUpdate(auto: Boolean) {
+        if (updating) return
+        updating = true
+        if (!auto) toast("Buscando actualización…")
+        Thread {
+            val info = try { Updater.fetchLatest() } catch (e: Exception) { null }
+            ui.post {
+                val cur = Updater.currentBuild(this)
+                if (info == null) {
+                    updating = false
+                    if (!auto) toast("No se pudo revisar (¿hay internet?)")
+                } else if (info.build <= cur) {
+                    updating = false
+                    if (!auto) toast("Ya tienes la última versión (build $cur)")
+                } else {
+                    toast("Descargando Mix MC build ${info.build}…")
+                    Thread {
+                        val file = try { Updater.download(this, info.url) } catch (e: Exception) { null }
+                        ui.post {
+                            updating = false
+                            if (file == null) toast("Falló la descarga de la actualización")
+                            else askInstall(file, info.build)
+                        }
+                    }.start()
+                }
+            }
+        }.start()
+    }
+
+    private fun askInstall(file: File, build: Int) {
+        dlg().setTitle("Actualización lista")
+            .setMessage("Mix MC build $build ya se descargó. ¿Instalar ahora?\n\nTip: no lo hagas a media función.")
+            .setPositiveButton("Actualizar") { _, _ ->
+                if (!canInstall()) {
+                    pendingInstall = file; pendingBuild = build
+                    toast("Activa \"Permitir de esta fuente\" y regresa a la app")
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                } else {
+                    try { Updater.install(this, file) } catch (e: Exception) { toast("No se pudo instalar: ${e.message}") }
+                }
+            }
+            .setNegativeButton("Después", null)
+            .show()
+    }
+
+    // ---------------------------------------------------------------- Ajustes y respaldo
+
+    private fun showSettings() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(18), px(8), px(18), px(8)) }
+        box.addView(label("VERSIÓN", 13f, cGreen))
+        val vr = row()
+        vr.addView(label("Mix MC build ${Updater.currentBuild(this)}", 14f, Color.WHITE))
+        vr.addView(chip("Buscar actualización") { checkUpdate(false) })
+        box.addView(vr)
+        box.addView(label("FUENTE DEL RTA (para el caza-feedback)", 13f, cGreen))
+        box.addView(label("Número que usa la consola para CH 1. Después: CH 2 = +1 … MON 1 = +26, LR = +36."))
+        val offEdit = EditText(this).apply {
+            setText(engine.rtaOffset.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+        }
+        box.addView(offEdit)
+        box.addView(label("Dirección OSC de la fuente del RTA:"))
+        val addrEdit = EditText(this).apply { setText(engine.rtaAddr); setSingleLine() }
+        box.addView(addrEdit)
+        val tr = row()
+        tr.addView(chip("Probar → CH 1") {
+            engine.rtaAddr = addrEdit.text.toString().trim()
+            engine.testSource(offEdit.text.toString().toIntOrNull() ?: 0)
+            toast("Revisa en X AIR que el RTA muestre el CH 1")
+        })
+        tr.addView(chip("Probar → LR") {
+            engine.rtaAddr = addrEdit.text.toString().trim()
+            engine.testSource((offEdit.text.toString().toIntOrNull() ?: 0) + 36)
+            toast("Revisa en X AIR que el RTA muestre el LR")
+        })
+        box.addView(tr)
+
+        box.addView(label("MEZCLA", 13f, cGreen))
+        val chk = CheckBox(this).apply {
+            text = "Bloquear deslizamiento de la tira (solo pestañas)"
+            isChecked = mixer.scrollLock
+            setTextColor(Color.WHITE)
+        }
+        box.addView(chk)
+        box.addView(chip("Reiniciar ancho de canales") {
+            prefs.edit().remove(if (isTablet) "stripW_t" else "stripW_p").apply()
+            val count = if (isTablet) 17f else 8.5f
+            mixer.stripW = ((mixer.width - 92 * dp) / count).coerceIn(40 * dp, 170 * dp)
+            mixer.clampScroll(); mixer.invalidate()
+        })
+
+        box.addView(label("RESPALDO", 13f, cGreen))
+        box.addView(label("Guarda todos los parámetros que la app leyó de la consola (no incluye phantom)."))
+        val br = row()
+        br.addView(chip("Guardar respaldo") { saveBackup("respaldo.txt", false) })
+        br.addView(chip("Restaurar…") { restoreMenu() })
+        box.addView(br)
+
+        val sv = ScrollView(this); sv.addView(box)
+        dlg().setTitle("Ajustes").setView(sv)
+            .setPositiveButton("Guardar") { _, _ ->
+                engine.rtaOffset = offEdit.text.toString().toIntOrNull() ?: 0
+                engine.rtaAddr = addrEdit.text.toString().trim().ifBlank { "/-stat/rtasource" }
+                mixer.scrollLock = chk.isChecked
+                prefs.edit()
+                    .putInt("rtaOffset", engine.rtaOffset)
+                    .putString("rtaAddr", engine.rtaAddr)
+                    .putBoolean("scrollLock", mixer.scrollLock)
+                    .apply()
+                engine.applyConfig()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun saveBackup(file: String, silent: Boolean) {
+        if (Mix.cache.isEmpty()) { if (!silent) toast("Aún no hay datos de la consola"); return }
+        val sb = StringBuilder()
+        for ((a, v) in Mix.cache) {
+            if (a.contains("/phantom")) continue
+            val t = when (v) { is Int -> "i"; is Float -> "f"; else -> "s" }
+            sb.append(a).append('\t').append(t).append('\t')
+                .append(v.toString().replace("\t", " ").replace("\n", " ")).append('\n')
+        }
+        try {
+            File(filesDir, file).writeText(sb.toString())
+            if (!silent) toast("Respaldo guardado (${Mix.cache.size} parámetros)")
+        } catch (e: Exception) {
+            if (!silent) toast("No se pudo guardar el respaldo")
+        }
+    }
+
+    private fun restoreMenu() {
+        val fmt = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault())
+        val files = listOf("respaldo.txt" to "Respaldo manual", "respaldo_conexion.txt" to "Al conectar")
+            .filter { File(filesDir, it.first).exists() }
+        if (files.isEmpty()) { toast("No hay respaldos todavía"); return }
+        val names = files.map { "${it.second} (${fmt.format(Date(File(filesDir, it.first).lastModified()))})" }.toTypedArray()
+        dlg().setTitle("Restaurar respaldo")
+            .setItems(names) { _, which ->
+                dlg().setTitle("¿Restaurar ${files[which].second}?")
+                    .setMessage("Se mandan a la consola todos los valores guardados (faders, envíos, EQ, dinámica, ganancias). Hazlo con el sistema bajo.")
+                    .setPositiveButton("Restaurar") { _, _ -> restore(files[which].first) }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            }
+            .show()
+    }
+
+    private fun restore(file: String) {
+        try {
+            val items = ArrayList<Pair<String, Any>>()
+            for (line in File(filesDir, file).readLines()) {
+                val p = line.split("\t")
+                if (p.size < 3 || !p[0].startsWith("/") || p[0].contains("/phantom")) continue
+                val v: Any = when (p[1]) {
+                    "i" -> p[2].toIntOrNull() ?: continue
+                    "f" -> p[2].toFloatOrNull() ?: continue
+                    else -> p[2]
+                }
+                items.add(p[0] to v)
+            }
+            client.sendBatch(items)
+            ui.postDelayed({ client.queryBatch(Mix.syncList()) }, items.size * 5L + 500L)
+            toast("Restaurando ${items.size} parámetros…")
+        } catch (e: Exception) {
+            toast("No se pudo leer el respaldo")
+        }
+    }
+
+    // ---------------------------------------------------------------- Feedback
+
+    private val hideBanner = Runnable { banner.visibility = View.GONE }
+
+    private fun onFeedback(e: FbEvent) {
+        val mix = Mix.mixShort(e.mix)
+        banner.text = if (e.strip != null)
+            "⚠ Feedback ${Conv.freqText(e.hz)} en $mix  →  ${e.strip.display}"
+        else
+            "⚠ Posible feedback ${Conv.freqText(e.hz)} en $mix · ${e.note}"
+        banner.tag = e.strip
+        banner.visibility = View.VISIBLE
+        ui.removeCallbacks(hideBanner)
+        ui.postDelayed(hideBanner, 6000)
+        mixer.invalidate()
+        updateTabAlerts()
+        if (panelKind != 0) refreshPanel(true)
+    }
+
+    // ---------------------------------------------------------------- Panel lateral
+
+    private fun closePanel() {
+        panel.visibility = View.GONE
+        panelKind = 0
+        panelStrip = null
+        panelEq = null
+        fast.clear(); slow.clear()
+        if (engine.state == FeedbackEngine.St.MANUAL) engine.stopManual()
+    }
+
+    private fun refreshPanel(full: Boolean) {
+        for (f in fast) f()
+        if (full) for (f in slow) f()
+        updatePanelRta()
+    }
+
+    private fun updatePanelRta() {
+        val eq = panelEq ?: return
+        val now = System.currentTimeMillis()
+        if (panelKind == 1) {
+            val s = panelStrip ?: return
+            eq.eqOn = s.eqOn
+            val manualHere = engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === s
+            eq.rta = if (manualHere) Mix.rta else null
+            eq.peak = if (manualHere) engine.peakHold else null
+            val marks = ArrayList<Float>()
+            if (manualHere) marks.addAll(engine.manualRings)
+            if (s.fbUntil > now && s.fbHz > 0f) marks.add(s.fbHz)
+            eq.markers = marks
+        } else if (panelKind == 2) {
+            eq.rta = if (engine.state == FeedbackEngine.St.WATCH) Mix.rta else null
+        }
+        eq.invalidate()
+    }
+
+    private fun headerRow(title: String): TextView {
+        val hdr = row()
+        val t = TextView(this).apply {
+            text = title; textSize = 20f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+        }
+        hdr.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        hdr.addView(chip("✕ Cerrar") { closePanel() })
+        panelContent.addView(hdr)
+        return t
+    }
+
+    fun openStrip(s: Strip) {
+        if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip !== s) engine.stopManual()
+        panelKind = 1
+        panelStrip = s
+        buildStripPanel(s)
+        panel.visibility = View.VISIBLE
+    }
+
+    private fun toggleChip(tv: TextView, on: Boolean, onText: String, offText: String) {
+        tv.text = if (on) onText else offText
+        setChip(tv, if (on) cGreen else cBtn, if (on) Color.BLACK else Color.WHITE)
+    }
+
+    private fun buildStripPanel(s: Strip) {
+        panelContent.removeAllViews(); fast.clear(); slow.clear()
+        val accent = mixer.accentFor(Mix.mode)
+
+        val title = headerRow("")
+        fast.add { title.text = "${s.display}   ·   ${s.shortLabel}" }
+
+        // Aviso de feedback
+        val fbBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelContent.addView(fbBox)
+        var lastEv: FbEvent? = null
+        var lastShown = false
+        slow.add {
+            val ev = engine.events.firstOrNull { it.strip === s }
+            val show = ev != null && System.currentTimeMillis() - ev.time < 180_000
+            if (ev === lastEv && show == lastShown) return@add
+            lastEv = ev; lastShown = show
+            fbBox.removeAllViews()
+            if (ev != null && show) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundBg(Color.parseColor("#3A2400"))
+                    setPadding(px(10), px(8), px(10), px(8))
+                }
+                card.addView(label("⚠ Feedback en ${Conv.freqText(ev.hz)} (${Mix.mixShort(ev.mix)}) · fuerza ${ev.score.toInt()} dB", 15f, cOrange))
+                val r = row()
+                r.addView(chip("Cortar en el canal", cOrange, Color.BLACK) { cutStrip(s, ev.hz) })
+                if (ev.mix in 1..6) r.addView(chip("Cortar en ${Mix.mixShort(ev.mix)}", cOrange, Color.BLACK) { cutBus(ev.mix, ev.hz) })
+                card.addView(r)
+                fbBox.addView(card)
+            }
+        }
+
+        // Ganancia y phantom
+        if (s.kind == Kind.CH) {
+            section("Ganancia")
+            fun gainStep(step: Float) {
+                val nv = (Conv.gainDb(s.gain) + step).coerceIn(-12f, 60f)
+                s.gain = Conv.gainF(nv)
+                sendF(String.format("/headamp/%02d/gain", s.num), s.gain)
+            }
+            stepper("Previo", { String.format("%+.1f dB", Conv.gainDb(s.gain)) },
+                listOf("−3" to { gainStep(-3f) }, "−1" to { gainStep(-1f) }, "+1" to { gainStep(1f) }, "+3" to { gainStep(3f) }))
+            val ph = chip("48V")
+            ph.setOnClickListener { toast("Mantén presionado para cambiar el phantom") }
+            ph.setOnLongClickListener {
+                val nv = !s.phantom
+                dlg().setTitle(if (nv) "¿Prender phantom +48V?" else "¿Apagar phantom +48V?")
+                    .setMessage("${s.display}. Baja el canal antes para evitar el golpe en el sistema.")
+                    .setPositiveButton(if (nv) "Prender" else "Apagar") { _, _ ->
+                        s.phantom = nv
+                        client.send(String.format("/headamp/%02d/phantom", s.num), if (nv) 1 else 0)
+                        refreshPanel(false)
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+                true
+            }
+            fast.add {
+                ph.text = if (s.phantom) "+48V ENCENDIDO (mantén para cambiar)" else "+48V apagado (mantén para cambiar)"
+                setChip(ph, if (s.phantom) cRed else cBtn, Color.WHITE)
+            }
+            panelContent.addView(ph)
+        }
+
+        // EQ
+        section("Ecualizador")
+        val eqOnChip = chip("EQ") {
+            s.eqOn = !s.eqOn
+            sendI("${s.base}/eq/on", if (s.eqOn) 1 else 0)
+            refreshPanel(false)
+        }
+        fast.add { toggleChip(eqOnChip, s.eqOn, "EQ ACTIVO", "EQ APAGADO") }
+        panelContent.addView(eqOnChip)
+
+        val eq = EqView(this)
+        eq.bands = s.bands
+        eq.accent = accent
+        panelContent.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 230 else 190)))
+        panelEq = eq
+
+        var sel = 0
+        val bandRow = row()
+        val bandChips = ArrayList<TextView>()
+        for (i in 0..3) {
+            val c = chip("Banda ${i + 1}") { sel = i; eq.selected = i; eq.invalidate(); refreshPanel(false) }
+            bandChips.add(c); bandRow.addView(c)
+        }
+        panelContent.addView(bandRow)
+        eq.onSelect = { i -> sel = i; refreshPanel(false) }
+        eq.onBandChanged = { i ->
+            val b = s.bands[i]
+            sendF("${s.base}/eq/${i + 1}/f", b.f)
+            sendF("${s.base}/eq/${i + 1}/g", b.g)
+            refreshPanel(false)
+        }
+        fast.add { for ((i, c) in bandChips.withIndex()) setChip(c, if (i == sel) cSel else cBtn, Color.WHITE) }
+
+        fun band() = s.bands[sel]
+        val typeChip = chip("Tipo") {
+            val b = band()
+            b.type = (b.type + 1) % 6
+            sendI("${s.base}/eq/${sel + 1}/type", b.type)
+            refreshPanel(false)
+        }
+        val tr = row()
+        tr.addView(label("Tipo", 14f, Color.WHITE), LinearLayout.LayoutParams(px(110), ViewGroup.LayoutParams.WRAP_CONTENT))
+        tr.addView(typeChip)
+        panelContent.addView(tr)
+        fast.add { typeChip.text = Conv.EQ_TYPES.getOrElse(band().type) { "?" } }
+
+        val sixth = 2f.pow(1f / 6f)
+        fun setFreq(mult: Float) {
+            val b = band()
+            b.f = Conv.eqFreqF((Conv.eqFreq(b.f) * mult).coerceIn(20f, 20000f))
+            sendF("${s.base}/eq/${sel + 1}/f", b.f)
+        }
+        fun setGain(step: Float) {
+            val b = band()
+            b.g = Conv.eqGainF((Conv.eqGain(b.g) + step).coerceIn(-15f, 15f))
+            sendF("${s.base}/eq/${sel + 1}/g", b.g)
+        }
+        fun setQ(mult: Float) {
+            val b = band()
+            b.q = Conv.eqQF((Conv.eqQ(b.q) * mult).coerceIn(0.3f, 10f))
+            sendF("${s.base}/eq/${sel + 1}/q", b.q)
+        }
+        stepper("Frecuencia", { Conv.freqText(Conv.eqFreq(band().f)) },
+            listOf("◀◀" to { setFreq(1f / (sixth * sixth)) }, "◀" to { setFreq(1f / sixth) }, "▶" to { setFreq(sixth) }, "▶▶" to { setFreq(sixth * sixth) }))
+        stepper("Ganancia", { val b = band(); if (b.type == 0 || b.type == 5) "—" else String.format("%+.1f dB", Conv.eqGain(b.g)) },
+            listOf("−1" to { setGain(-1f) }, "−0.5" to { setGain(-0.5f) }, "+0.5" to { setGain(0.5f) }, "+1" to { setGain(1f) }))
+        stepper("Q", { String.format("%.1f", Conv.eqQ(band().q)) },
+            listOf("Ancho" to { setQ(1f / 1.25f) }, "Angosto" to { setQ(1.25f) }))
+        fast.add { eq.selected = sel; eq.invalidate() }
+
+        // RTA del canal / ring-out
+        section("RTA de este canal · Ring-out")
+        panelContent.addView(label("En la prueba de sonido: activa el análisis y sube el fader poco a poco, a mano. Las frecuencias que empiecen a anillar aparecen aquí y en la gráfica (línea naranja)."))
+        val rtaBtn = chip("▶ Analizar este canal") {
+            if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === s) engine.stopManual() else engine.startManual(s)
+            refreshPanel(true)
+        }
+        panelContent.addView(rtaBtn)
+        val rings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelContent.addView(rings)
+        var ringsKey = ""
+        slow.add {
+            val on = engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === s
+            toggleChip(rtaBtn, on, "■ Detener análisis", "▶ Analizar este canal")
+            val key = "$on:${engine.manualRings.size}:${engine.manualRings.lastOrNull()}"
+            if (key == ringsKey) return@add
+            ringsKey = key
+            rings.removeAllViews()
+            if (on) {
+                if (engine.manualRings.isEmpty()) rings.addView(label("Sin frecuencias problema todavía…"))
+                for (hz in engine.manualRings.toList()) {
+                    val r = row()
+                    r.addView(label("● ${Conv.freqText(hz)}", 15f, cOrange), LinearLayout.LayoutParams(px(130), ViewGroup.LayoutParams.WRAP_CONTENT))
+                    r.addView(chip("Cortar −4 dB") { cutStrip(s, hz) })
+                    rings.addView(r)
+                }
+            }
+        }
+
+        // Dinamica (solo canales)
+        if (s.kind == Kind.CH) {
+            section("Compresor")
+            val dynChip = chip("COMP") {
+                s.dynOn = !s.dynOn; sendI("${s.base}/dyn/on", if (s.dynOn) 1 else 0); refreshPanel(false)
+            }
+            fast.add { toggleChip(dynChip, s.dynOn, "COMP ACTIVO", "COMP APAGADO") }
+            panelContent.addView(dynChip)
+            fun dynThr(step: Float) {
+                s.dynThr = Conv.dynThrF((Conv.dynThr(s.dynThr) + step).coerceIn(-60f, 0f))
+                sendF("${s.base}/dyn/thr", s.dynThr)
+            }
+            stepper("Threshold", { String.format("%.1f dB", Conv.dynThr(s.dynThr)) },
+                listOf("−3" to { dynThr(-3f) }, "−1" to { dynThr(-1f) }, "+1" to { dynThr(1f) }, "+3" to { dynThr(3f) }))
+            stepper("Ratio", { Conv.RATIOS.getOrElse(s.dynRatio) { "?" } + ":1" },
+                listOf("−" to {
+                    s.dynRatio = (s.dynRatio - 1).coerceIn(0, 11); sendI("${s.base}/dyn/ratio", s.dynRatio)
+                }, "+" to {
+                    s.dynRatio = (s.dynRatio + 1).coerceIn(0, 11); sendI("${s.base}/dyn/ratio", s.dynRatio)
+                }))
+
+            section("Gate")
+            val gateChip = chip("GATE") {
+                s.gateOn = !s.gateOn; sendI("${s.base}/gate/on", if (s.gateOn) 1 else 0); refreshPanel(false)
+            }
+            fast.add { toggleChip(gateChip, s.gateOn, "GATE ACTIVO", "GATE APAGADO") }
+            panelContent.addView(gateChip)
+            fun gateThr(step: Float) {
+                s.gateThr = Conv.gateThrF((Conv.gateThr(s.gateThr) + step).coerceIn(-80f, 0f))
+                sendF("${s.base}/gate/thr", s.gateThr)
+            }
+            stepper("Threshold", { String.format("%.1f dB", Conv.gateThr(s.gateThr)) },
+                listOf("−3" to { gateThr(-3f) }, "−1" to { gateThr(-1f) }, "+1" to { gateThr(1f) }, "+3" to { gateThr(3f) }))
+        }
+
+        // Salud
+        section("Salud del canal")
+        val health = label("", 14f, Color.WHITE)
+        panelContent.addView(health)
+        fast.add {
+            val notes = s.healthNotes()
+            health.text = "Pico máximo: ${if (s.maxPeak <= -89f) "—" else String.format("%.1f dB", s.maxPeak)}   ·   Saturaciones: ${s.clips}" +
+                (if (notes.isEmpty()) "\nSin problemas detectados" else "\n" + notes.joinToString("\n") { "• $it" })
+            health.setTextColor(if (notes.isEmpty()) Color.WHITE else cOrange)
+        }
+
+        refreshPanel(true)
+    }
+
+    private fun openDiag() {
+        if (engine.state == FeedbackEngine.St.MANUAL) engine.stopManual()
+        panelKind = 2
+        panelStrip = null
+        buildDiagPanel()
+        panel.visibility = View.VISIBLE
+    }
+
+    private fun buildDiagPanel() {
+        panelContent.removeAllViews(); fast.clear(); slow.clear()
+        headerRow("🩺 Diagnóstico")
+
+        val onChip = chip("Caza-feedback") { engine.setEnabled(!engine.enabled); refreshPanel(true) }
+        fast.add { toggleChip(onChip, engine.enabled, "Caza-feedback ACTIVO", "Caza-feedback APAGADO") }
+        panelContent.addView(onChip)
+
+        panelContent.addView(label("Vigilar la mezcla:", 14f, Color.WHITE))
+        val wScroll = HorizontalScrollView(this)
+        val wRow = row()
+        val wChips = ArrayList<TextView>()
+        for (m in 0..6) {
+            val c = chip(Mix.mixShort(m)) { engine.setWatch(m); refreshPanel(true) }
+            wChips.add(c); wRow.addView(c)
+        }
+        wScroll.addView(wRow)
+        panelContent.addView(wScroll)
+        fast.add { for ((m, c) in wChips.withIndex()) setChip(c, if (m == engine.watchMix) mixer.accentFor(m) else cBtn, if (m == engine.watchMix) Color.BLACK else Color.WHITE) }
+
+        stepper("Sensibilidad", { "${engine.thresholdDb.toInt()} dB" },
+            listOf("Más" to {
+                engine.thresholdDb = (engine.thresholdDb - 1f).coerceIn(6f, 30f)
+                prefs.edit().putFloat("thr", engine.thresholdDb).apply()
+            }, "Menos" to {
+                engine.thresholdDb = (engine.thresholdDb + 1f).coerceIn(6f, 30f)
+                prefs.edit().putFloat("thr", engine.thresholdDb).apply()
+            }))
+        stepper("Sostenido", { "${engine.holdMs.toInt()} ms" },
+            listOf("−" to {
+                engine.holdMs = (engine.holdMs - 200f).coerceIn(400f, 3000f)
+                prefs.edit().putFloat("hold", engine.holdMs).apply()
+            }, "+" to {
+                engine.holdMs = (engine.holdMs + 200f).coerceIn(400f, 3000f)
+                prefs.edit().putFloat("hold", engine.holdMs).apply()
+            }))
+        panelContent.addView(label("Sensibilidad = cuánto tiene que sobresalir una frecuencia. Sostenido = cuánto tiempo antes de avisar. Si te marca falsas alarmas con la música, baja la sensibilidad o sube el tiempo."))
+
+        val status = label("", 14f, cGreen)
+        panelContent.addView(status)
+        fast.add { status.text = "Estado: ${engine.status}" }
+
+        val eq = EqView(this)
+        panelContent.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(140)))
+        panelEq = eq
+
+        val hTitle = row()
+        hTitle.addView(TextView(this).apply {
+            text = "Historial de feedback"; textSize = 15f; setTypeface(null, Typeface.BOLD)
+            setTextColor(cOrange); setPadding(px(4), px(16), px(4), px(4))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        hTitle.addView(chip("Borrar") { engine.clearHistory(); refreshPanel(true) })
+        panelContent.addView(hTitle)
+        val hist = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelContent.addView(hist)
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+        var histKey = "-"
+        slow.add {
+            val key = "${engine.events.size}:${engine.events.firstOrNull()?.time}"
+            if (key == histKey) return@add
+            histKey = key
+            hist.removeAllViews()
+            if (engine.events.isEmpty()) hist.addView(label("Sin eventos todavía."))
+            // Resumen por canal
+            val counts = engine.events.filter { it.strip != null }.groupBy { it.strip!!.id }
+            if (counts.isNotEmpty()) {
+                val summary = counts.entries.sortedByDescending { it.value.size }.joinToString("\n") { (id, evs) ->
+                    val st = Mix.strips[id]
+                    val freqs = evs.map { Conv.freqText(it.hz) }.distinct().take(3).joinToString(", ")
+                    "• ${st.display}: ${evs.size} ${if (evs.size == 1) "vez" else "veces"} ($freqs)"
+                }
+                hist.addView(label(summary, 14f, Color.WHITE))
+            }
+            for (ev in engine.events.take(25)) {
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundBg(Color.parseColor("#1C2029"))
+                    setPadding(px(8), px(6), px(8), px(6))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(4) }
+                }
+                val who = ev.strip?.display ?: "?"
+                box.addView(label("${fmt.format(Date(ev.time))} · ${Mix.mixShort(ev.mix)} · $who · ${Conv.freqText(ev.hz)}", 14f, if (ev.strip != null) cOrange else Color.WHITE))
+                box.addView(label(ev.note + if (ev.strip != null) " · fuerza ${ev.score.toInt()} dB" else ""))
+                val r = row()
+                val st = ev.strip
+                if (st != null) {
+                    r.addView(chip("Ver canal") { revealStrip(st); openStrip(st) })
+                    r.addView(chip("Cortar en canal") { cutStrip(st, ev.hz) })
+                }
+                if (ev.mix in 1..6) r.addView(chip("Cortar en ${Mix.mixShort(ev.mix)}") { cutBus(ev.mix, ev.hz) })
+                box.addView(r)
+                hist.addView(box)
+            }
+        }
+
+        val sTitle = row()
+        sTitle.addView(TextView(this).apply {
+            text = "Salud de canales"; textSize = 15f; setTypeface(null, Typeface.BOLD)
+            setTextColor(cGreen); setPadding(px(4), px(16), px(4), px(4))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        sTitle.addView(chip("Reiniciar") { for (s in Mix.strips) s.resetHealth(); refreshPanel(true) })
+        panelContent.addView(sTitle)
+        val healthBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelContent.addView(healthBox)
+        slow.add {
+            healthBox.removeAllViews()
+            var any = false
+            for (s in Mix.strips) {
+                if (s.kind == Kind.FXR) continue
+                val notes = s.healthNotes()
+                if (s.activeMs == 0L && notes.isEmpty()) continue
+                any = true
+                val txt = "${s.shortLabel} · ${s.display}: pico ${String.format("%.0f", s.maxPeak)} dB" +
+                    (if (notes.isEmpty()) " · OK" else "\n   " + notes.joinToString("\n   "))
+                val l = label(txt, 14f, if (notes.isEmpty()) Color.WHITE else cOrange)
+                l.setOnClickListener { revealStrip(s); openStrip(s) }
+                healthBox.addView(l)
+            }
+            if (!any) healthBox.addView(label("Sin datos todavía (aparecen los canales con señal)."))
+        }
+
+        section("Respaldo")
+        panelContent.addView(label("Antes de hacer pruebas guarda un respaldo para regresar todo como estaba."))
+        val br = row()
+        br.addView(chip("Guardar respaldo") { saveBackup("respaldo.txt", false) })
+        br.addView(chip("Restaurar…") { restoreMenu() })
+        panelContent.addView(br)
+
+        refreshPanel(true)
+    }
+}

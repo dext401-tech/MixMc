@@ -1,0 +1,396 @@
+package com.mc.mixmc
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.max
+
+enum class Kind { CH, AUX, FXR }
+
+class Band {
+    var type = 2
+    var f = 0.5f
+    var g = 0.5f
+    var q = 0.5f
+}
+
+class Strip(val kind: Kind, val num: Int, val id: Int) {
+    var name = ""
+    var color = 0
+    var fader = 0f
+    var on = true
+    var solo = false
+    val sends = FloatArray(10)
+
+    var gain = 0f
+    var phantom = false
+    var eqOn = true
+    val bands = Array(4) { Band() }
+    var dynOn = false
+    var dynThr = 1f
+    var dynRatio = 3
+    var gateOn = false
+    var gateThr = 0f
+
+    // En vivo
+    var meter = -90f
+    var clipUntil = 0L
+    var warnUntil = 0L
+    var fbHz = 0f
+    var fbUntil = 0L
+    var fbMix = 0
+
+    // Salud
+    var clips = 0
+    var wasClip = false
+    var maxPeak = -90f
+    var activeMs = 0L
+    var hotMs = 0L
+    var gateObsMs = 0L
+    var gateClosedMs = 0L
+
+    val base: String
+        get() = when (kind) {
+            Kind.CH -> String.format("/ch/%02d", num)
+            Kind.AUX -> "/rtn/aux"
+            Kind.FXR -> "/rtn/$num"
+        }
+
+    val shortLabel: String
+        get() = when (kind) {
+            Kind.CH -> "CH $num"
+            Kind.AUX -> "AUX"
+            Kind.FXR -> "FX$num RTN"
+        }
+
+    val display: String
+        get() = if (name.isNotBlank()) name else when (kind) {
+            Kind.CH -> "CH $num"
+            Kind.AUX -> "Aux"
+            Kind.FXR -> "FX $num"
+        }
+
+    val soloIdx: Int
+        get() = when (kind) {
+            Kind.CH -> num
+            Kind.AUX -> 17
+            Kind.FXR -> 17 + num
+        }
+
+    /** Posicion de la fuente en la lista del RTA / medidores (CH1 = 0). */
+    val rtaIdx: Int
+        get() = when (kind) {
+            Kind.CH -> num - 1
+            Kind.AUX -> 16
+            Kind.FXR -> 18 + (num - 1) * 2
+        }
+
+    fun sendCount() = if (kind == Kind.FXR) 6 else 10
+
+    fun resetHealth() {
+        clips = 0; maxPeak = -90f; activeMs = 0; hotMs = 0; gateObsMs = 0; gateClosedMs = 0
+    }
+
+    fun healthNotes(): List<String> {
+        val out = ArrayList<String>()
+        if (clips > 0) out.add("Saturó $clips ${if (clips == 1) "vez" else "veces"}")
+        if (activeMs > 30_000 && maxPeak < -30f) out.add("Ganancia baja (pico ${maxPeak.toInt()} dB)")
+        if (activeMs > 15_000 && hotMs > activeMs / 5) out.add("Ganancia alta: ${hotMs * 100 / activeMs}% del tiempo arriba de -6 dB")
+        if (gateOn && gateObsMs > 60_000 && gateClosedMs == 0L) out.add("Gate siempre abierto (threshold muy bajo)")
+        return out
+    }
+}
+
+object Mix {
+    const val CLIP_DB = -1f
+    const val WARN_DB = -6f
+
+    val strips: List<Strip> = ArrayList<Strip>().also { l ->
+        for (i in 1..16) l.add(Strip(Kind.CH, i, l.size))
+        l.add(Strip(Kind.AUX, 0, l.size))
+        for (i in 1..4) l.add(Strip(Kind.FXR, i, l.size))
+    }
+
+    /** 0 = LR, 1..6 = MON 1..6, 7..10 = FX 1..4 */
+    var mode = 0
+
+    var lrFader = 0f
+    var lrOn = true
+    var lrMeter = -90f
+    val busFader = FloatArray(6)
+    val busOn = BooleanArray(6) { true }
+    val busName = Array(6) { "" }
+    val busMeter = FloatArray(6) { -90f }
+    val busTap = IntArray(6) { 3 }
+    val busBands = Array(6) { Array(6) { Band() } }
+    val fxFader = FloatArray(4)
+    val fxOn = BooleanArray(4) { true }
+    val fxName = Array(4) { "" }
+    val fxMeter = FloatArray(4) { -90f }
+
+    var rta = FloatArray(0)
+
+    /** Todos los parametros recibidos (para respaldo). */
+    val cache = LinkedHashMap<String, Any>()
+
+    fun mixShort(m: Int): String = when {
+        m == 0 -> "LR"
+        m <= 6 -> "MON $m"
+        else -> "FX ${m - 6}"
+    }
+
+    fun mixLabel(m: Int = mode): String = when {
+        m == 0 -> "LR"
+        m <= 6 -> if (busName[m - 1].isNotBlank()) "MON $m · ${busName[m - 1]}" else "MON $m"
+        else -> if (fxName[m - 7].isNotBlank()) "FX ${m - 6} · ${fxName[m - 7]}" else "FX ${m - 6}"
+    }
+
+    fun stripValue(s: Strip): Float =
+        if (mode == 0) s.fader else if (mode - 1 < s.sendCount()) s.sends[mode - 1] else 0f
+
+    fun stripAddr(s: Strip): String? =
+        if (mode == 0) "${s.base}/mix/fader"
+        else if (mode - 1 < s.sendCount()) String.format("%s/mix/%02d/level", s.base, mode)
+        else null
+
+    fun setStripValue(s: Strip, v: Float) {
+        if (mode == 0) s.fader = v else if (mode - 1 < s.sendCount()) s.sends[mode - 1] = v
+    }
+
+    fun masterValue(): Float = when {
+        mode == 0 -> lrFader
+        mode <= 6 -> busFader[mode - 1]
+        else -> fxFader[mode - 7]
+    }
+
+    fun setMasterValue(v: Float) {
+        when {
+            mode == 0 -> lrFader = v
+            mode <= 6 -> busFader[mode - 1] = v
+            else -> fxFader[mode - 7] = v
+        }
+    }
+
+    fun masterAddr(): String = when {
+        mode == 0 -> "/lr/mix/fader"
+        mode <= 6 -> "/bus/$mode/mix/fader"
+        else -> "/fxsend/${mode - 6}/mix/fader"
+    }
+
+    fun masterOn(): Boolean = when {
+        mode == 0 -> lrOn
+        mode <= 6 -> busOn[mode - 1]
+        else -> fxOn[mode - 7]
+    }
+
+    fun setMasterOn(v: Boolean) {
+        when {
+            mode == 0 -> lrOn = v
+            mode <= 6 -> busOn[mode - 1] = v
+            else -> fxOn[mode - 7] = v
+        }
+    }
+
+    fun masterOnAddr(): String = when {
+        mode == 0 -> "/lr/mix/on"
+        mode <= 6 -> "/bus/$mode/mix/on"
+        else -> "/fxsend/${mode - 6}/mix/on"
+    }
+
+    fun masterMeter(): Float = when {
+        mode == 0 -> lrMeter
+        mode <= 6 -> busMeter[mode - 1]
+        else -> fxMeter[mode - 7]
+    }
+
+    private fun shorts(blob: ByteArray): ShortArray {
+        if (blob.size < 6) return ShortArray(0)
+        val n = (blob.size - 4) / 2
+        val bb = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
+        return ShortArray(n) { bb.getShort(4 + it * 2) }
+    }
+
+    private fun db(v: Short) = v.toInt() / 256f
+    private fun db2(a: Short, b: Short) = max(a.toInt(), b.toInt()) / 256f
+
+    /** Devuelve true si el mensaje cambio algo. */
+    fun handle(m: OscMessage): Boolean {
+        val a = m.address
+        if (a == "/meters/1") {
+            val blob = m.args.firstOrNull() as? ByteArray ?: return false
+            val v = shorts(blob)
+            if (v.size < 38) return false
+            for (i in 0..15) strips[i].meter = db(v[i])
+            strips[16].meter = db2(v[16], v[17])
+            for (k in 0..3) strips[17 + k].meter = db2(v[18 + 2 * k], v[19 + 2 * k])
+            for (k in 0..5) busMeter[k] = db(v[26 + k])
+            for (k in 0..3) fxMeter[k] = db(v[32 + k])
+            lrMeter = db2(v[36], v[37])
+            return true
+        }
+        if (a == "/meters/4") {
+            val blob = m.args.firstOrNull() as? ByteArray ?: return false
+            val v = shorts(blob)
+            if (v.isEmpty()) return false
+            rta = FloatArray(v.size) { db(v[it]) }
+            return true
+        }
+        if (m.args.isEmpty()) return false
+        val v = m.args[0]
+        if (v is ByteArray) return false
+        if (!a.startsWith("/-") && !a.startsWith("/meters") && a != "/xinfo" && a != "/status") cache[a] = v
+        val p = a.split("/")
+        if (p.size < 3) return false
+        try {
+            when (p[1]) {
+                "ch", "rtn" -> {
+                    val s = when {
+                        p[1] == "ch" -> strips[p[2].toInt() - 1]
+                        p[2] == "aux" -> strips[16]
+                        else -> strips[16 + p[2].toInt()]
+                    }
+                    if (s.kind == Kind.FXR && s.num !in 1..4) return false
+                    applyStrip(s, p.subList(3, p.size), v)
+                }
+                "headamp" -> {
+                    val n = p[2].toInt()
+                    if (n in 1..16 && p.size > 3) {
+                        if (p[3] == "gain") strips[n - 1].gain = v.toF()
+                        if (p[3] == "phantom") strips[n - 1].phantom = v.toI() != 0
+                    }
+                }
+                "lr" -> if (p.size > 3 && p[2] == "mix") {
+                    if (p[3] == "fader") lrFader = v.toF()
+                    if (p[3] == "on") lrOn = v.toI() != 0
+                }
+                "bus" -> {
+                    val n = p[2].toInt()
+                    if (n !in 1..6 || p.size < 5) return false
+                    when (p[3]) {
+                        "mix" -> {
+                            if (p[4] == "fader") busFader[n - 1] = v.toF()
+                            if (p[4] == "on") busOn[n - 1] = v.toI() != 0
+                        }
+                        "config" -> if (p[4] == "name") busName[n - 1] = v.toString()
+                        "eq" -> if (p.size > 5) {
+                            val b = p[4].toInt()
+                            if (b in 1..6) setBand(busBands[n - 1][b - 1], p[5], v)
+                        }
+                    }
+                }
+                "fxsend" -> {
+                    val n = p[2].toInt()
+                    if (n !in 1..4 || p.size < 5) return false
+                    if (p[3] == "mix" && p[4] == "fader") fxFader[n - 1] = v.toF()
+                    if (p[3] == "mix" && p[4] == "on") fxOn[n - 1] = v.toI() != 0
+                    if (p[3] == "config" && p[4] == "name") fxName[n - 1] = v.toString()
+                }
+                "-stat" -> if (p[2] == "solosw" && p.size > 3) {
+                    val idx = p[3].toInt()
+                    strips.firstOrNull { it.soloIdx == idx }?.solo = v.toI() != 0
+                }
+            }
+        } catch (e: Exception) {
+            return false
+        }
+        return true
+    }
+
+    private fun setBand(b: Band, field: String, v: Any) {
+        when (field) {
+            "type" -> b.type = v.toI()
+            "f" -> b.f = v.toF()
+            "g" -> b.g = v.toF()
+            "q" -> b.q = v.toF()
+        }
+    }
+
+    private fun applyStrip(s: Strip, rest: List<String>, v: Any) {
+        if (rest.size < 2) return
+        when (rest[0]) {
+            "mix" -> when {
+                rest[1] == "fader" -> s.fader = v.toF()
+                rest[1] == "on" -> s.on = v.toI() != 0
+                rest.size >= 3 && rest[2] == "level" -> {
+                    val k = rest[1].toInt() - 1
+                    if (k in 0..9) s.sends[k] = v.toF()
+                }
+                rest.size >= 3 && rest[2] == "tap" && s.kind == Kind.CH && s.num == 1 -> {
+                    val k = rest[1].toInt() - 1
+                    if (k in 0..5) busTap[k] = v.toI()
+                }
+            }
+            "config" -> {
+                if (rest[1] == "name") s.name = v.toString()
+                if (rest[1] == "color") s.color = v.toI()
+            }
+            "eq" -> {
+                if (rest[1] == "on") s.eqOn = v.toI() != 0
+                else if (rest.size >= 3) {
+                    val b = rest[1].toInt()
+                    if (b in 1..4) setBand(s.bands[b - 1], rest[2], v)
+                }
+            }
+            "dyn" -> when (rest[1]) {
+                "on" -> s.dynOn = v.toI() != 0
+                "thr" -> s.dynThr = v.toF()
+                "ratio" -> s.dynRatio = v.toI()
+            }
+            "gate" -> when (rest[1]) {
+                "on" -> s.gateOn = v.toI() != 0
+                "thr" -> s.gateThr = v.toF()
+            }
+        }
+    }
+
+    /** Alertas de saturacion y estadisticas de salud con cada lectura de medidores. */
+    fun updateAlerts(now: Long, dtMs: Long) {
+        for (s in strips) {
+            val d = s.meter
+            if (d >= CLIP_DB) {
+                s.clipUntil = now + 2000
+                if (!s.wasClip) { s.clips++; s.wasClip = true }
+            } else if (d < CLIP_DB - 3f) {
+                s.wasClip = false
+            }
+            if (d >= WARN_DB) s.warnUntil = now + 1500
+            if (d > s.maxPeak) s.maxPeak = d
+            if (d > -50f) {
+                s.activeMs += dtMs
+                if (d > WARN_DB) s.hotMs += dtMs
+            }
+            if (s.gateOn) {
+                s.gateObsMs += dtMs
+                if (d < Conv.gateThr(s.gateThr)) s.gateClosedMs += dtMs
+            }
+        }
+    }
+
+    /** Lista de direcciones para pedir todo el estado de la consola. */
+    fun syncList(): List<String> {
+        val l = ArrayList<String>()
+        for (s in strips) {
+            val b = s.base
+            l.add("$b/mix/fader"); l.add("$b/mix/on"); l.add("$b/config/name"); l.add("$b/config/color")
+            for (k in 1..s.sendCount()) l.add(String.format("%s/mix/%02d/level", b, k))
+            l.add("$b/eq/on")
+            for (band in 1..4) for (f in listOf("type", "f", "g", "q")) l.add("$b/eq/$band/$f")
+            if (s.kind == Kind.CH) {
+                l.add("$b/dyn/on"); l.add("$b/dyn/thr"); l.add("$b/dyn/ratio")
+                l.add("$b/gate/on"); l.add("$b/gate/thr")
+                l.add(String.format("/headamp/%02d/gain", s.num))
+                l.add(String.format("/headamp/%02d/phantom", s.num))
+                if (s.num == 1) for (k in 1..6) l.add(String.format("%s/mix/%02d/tap", b, k))
+            }
+            l.add(String.format("/-stat/solosw/%02d", s.soloIdx))
+        }
+        l.add("/lr/mix/fader"); l.add("/lr/mix/on")
+        for (n in 1..6) {
+            l.add("/bus/$n/mix/fader"); l.add("/bus/$n/mix/on"); l.add("/bus/$n/config/name")
+            for (band in 1..6) for (f in listOf("type", "f", "g", "q")) l.add("/bus/$n/eq/$band/$f")
+        }
+        for (n in 1..4) {
+            l.add("/fxsend/$n/mix/fader"); l.add("/fxsend/$n/mix/on"); l.add("/fxsend/$n/config/name")
+        }
+        return l
+    }
+}
