@@ -30,6 +30,10 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
     var dynRatio = 3
     var gateOn = false
     var gateThr = 0f
+    var gateRange = 1f
+    var invert = false
+    var hpOn = false
+    var hpf = 0f
 
     // En vivo
     var meter = -90f
@@ -338,6 +342,12 @@ object Mix {
             "gate" -> when (rest[1]) {
                 "on" -> s.gateOn = v.toI() != 0
                 "thr" -> s.gateThr = v.toF()
+                "range" -> s.gateRange = v.toF()
+            }
+            "preamp" -> when (rest[1]) {
+                "invert" -> s.invert = v.toI() != 0
+                "hpon" -> s.hpOn = v.toI() != 0
+                "hpf" -> s.hpf = v.toF()
             }
         }
     }
@@ -376,7 +386,8 @@ object Mix {
             for (band in 1..4) for (f in listOf("type", "f", "g", "q")) l.add("$b/eq/$band/$f")
             if (s.kind == Kind.CH) {
                 l.add("$b/dyn/on"); l.add("$b/dyn/thr"); l.add("$b/dyn/ratio")
-                l.add("$b/gate/on"); l.add("$b/gate/thr")
+                l.add("$b/gate/on"); l.add("$b/gate/thr"); l.add("$b/gate/range")
+                l.add("$b/preamp/invert"); l.add("$b/preamp/hpon"); l.add("$b/preamp/hpf")
                 l.add(String.format("/headamp/%02d/gain", s.num))
                 l.add(String.format("/headamp/%02d/phantom", s.num))
                 if (s.num == 1) for (k in 1..6) l.add(String.format("%s/mix/%02d/tap", b, k))

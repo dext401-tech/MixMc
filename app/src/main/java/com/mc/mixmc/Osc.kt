@@ -129,6 +129,12 @@ object Conv {
     fun gateThr(f: Float) = -80f + 80f * f
     fun gateThrF(db: Float) = ((db + 80f) / 80f).coerceIn(0f, 1f)
 
+    fun gateRange(f: Float) = 3f + 57f * f
+    fun gateRangeF(db: Float) = ((db - 3f) / 57f).coerceIn(0f, 1f)
+    fun hpfHz(f: Float) = 20f * 20f.pow(f)
+    fun hpfF(hz: Float) = (ln(hz / 20f) / ln(20f)).coerceIn(0f, 1f)
+    val RATIO_VALUES = floatArrayOf(1.1f, 1.3f, 1.5f, 2f, 2.5f, 3f, 4f, 5f, 7f, 10f, 20f, 100f)
+
     val RATIOS = arrayOf("1.1", "1.3", "1.5", "2", "2.5", "3", "4", "5", "7", "10", "20", "100")
     val EQ_TYPES = arrayOf("LCut", "LShv", "PEQ", "VEQ", "HShv", "HCut")
 

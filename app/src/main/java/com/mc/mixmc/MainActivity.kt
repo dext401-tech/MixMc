@@ -139,7 +139,9 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (panelKind != 0) closePanel() else super.onBackPressed()
+        if (panelKind != 0) closePanel()
+        else if (ovStrip != null) closeOverview()
+        else super.onBackPressed()
     }
 
     private fun hideBars() {
@@ -166,6 +168,7 @@ class MainActivity : Activity() {
                 updateStatus()
                 updateTabAlerts()
                 if (panelKind != 0) refreshPanel(tickCount % 10 == 0)
+                refreshOverview()
             }
             ui.postDelayed(this, 100)
         }
@@ -296,6 +299,13 @@ class MainActivity : Activity() {
         sv.addView(panelContent)
         panel.addView(sv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         val pw = if (isTablet) (resources.displayMetrics.widthPixels * 0.5f).toInt() else ViewGroup.LayoutParams.MATCH_PARENT
+        overview = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0F1115"))
+            elevation = 10 * dp
+            isClickable = true
+        }
+        root.addView(overview, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(panel, FrameLayout.LayoutParams(pw, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
 
         banner = TextView(this).apply {
@@ -625,6 +635,7 @@ class MainActivity : Activity() {
                 lastMeterTime = now
                 Mix.updateAlerts(now, dt)
                 mixer.invalidate()
+                for (f in ovMeters) f()
             }
             "/meters/4" -> {
                 engine.onRta(Mix.rta, System.currentTimeMillis())
@@ -642,6 +653,7 @@ class MainActivity : Activity() {
             refreshMixButtons()
             mixer.invalidate()
             if (panelKind != 0) refreshPanel(false)
+            refreshOverview()
         }, 120)
     }
 
@@ -931,7 +943,8 @@ class MainActivity : Activity() {
         panelStrip = null
         panelEq = null
         fast.clear(); slow.clear()
-        if (engine.state == FeedbackEngine.St.MANUAL) engine.stopManual()
+        if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip !== ovStrip) engine.stopManual()
+        refreshOverview()
     }
 
     private fun refreshPanel(full: Boolean) {
@@ -941,6 +954,19 @@ class MainActivity : Activity() {
     }
 
     private fun updatePanelRta() {
+        val oe = ovEq
+        val os = ovStrip
+        if (oe != null && os != null) {
+            val here = engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === os
+            oe.eqOn = os.eqOn
+            oe.rta = if (here) Mix.rta else null
+            oe.peak = if (here) engine.peakHold else null
+            val marks = ArrayList<Float>()
+            if (here) marks.addAll(engine.manualRings)
+            if (os.fbUntil > System.currentTimeMillis() && os.fbHz > 0f) marks.add(os.fbHz)
+            oe.markers = marks
+            oe.invalidate()
+        }
         val eq = panelEq ?: return
         val now = System.currentTimeMillis()
         if (panelKind == 1) {
@@ -970,7 +996,9 @@ class MainActivity : Activity() {
         return t
     }
 
-    fun openStrip(s: Strip) {
+    fun openStrip(s: Strip) = openOverview(s)
+
+    fun openStripPanel(s: Strip) {
         if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip !== s) engine.stopManual()
         panelKind = 1
         panelStrip = s
@@ -1333,5 +1361,303 @@ class MainActivity : Activity() {
         panelContent.addView(br)
 
         refreshPanel(true)
+    }
+
+    // ---------------------------------------------------------------- Vista de canal (estilo X AIR)
+
+    private lateinit var overview: FrameLayout
+    private var ovStrip: Strip? = null
+    private val ovFast = ArrayList<() -> Unit>()
+    private val ovMeters = ArrayList<() -> Unit>()
+    private var ovEq: EqView? = null
+
+    private fun refreshOverview() {
+        if (ovStrip == null) return
+        for (f in ovFast) f()
+        updatePanelRta()
+    }
+
+    fun openOverview(s: Strip) {
+        if (panelKind != 0) closePanel()
+        if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip !== s) engine.stopManual()
+        ovStrip = s
+        buildOverview(s)
+        overview.visibility = View.VISIBLE
+    }
+
+    private fun closeOverview() {
+        overview.visibility = View.GONE
+        if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === ovStrip) engine.stopManual()
+        ovStrip = null
+        ovEq = null
+        ovFast.clear(); ovMeters.clear()
+        overview.removeAllViews()
+    }
+
+    private fun stepStrip(s: Strip, dir: Int) {
+        val n = Mix.strips.size
+        val next = Mix.strips[(Mix.strips.indexOf(s) + dir + n) % n]
+        openOverview(next)
+        if (mixer.visible.contains(next)) mixer.scrollToStrip(next)
+    }
+
+    private fun fullW(v: View): View {
+        v.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { setMargins(0, px(3), 0, px(3)) }
+        return v
+    }
+
+    private fun sliderLp() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(46))
+
+    private fun confirmPhantom(s: Strip) {
+        val nv = !s.phantom
+        dlg().setTitle(if (nv) "¿Prender phantom +48V?" else "¿Apagar phantom +48V?")
+            .setMessage("${s.display}. Baja el canal antes para evitar el golpe en el sistema.")
+            .setPositiveButton(if (nv) "Prender" else "Apagar") { _, _ ->
+                s.phantom = nv
+                client.send(String.format("/headamp/%02d/phantom", s.num), if (nv) 1 else 0)
+                refreshOverview(); refreshPanel(false)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showHealth(s: Strip) {
+        val notes = s.healthNotes()
+        val msg = "Pico máximo: ${if (s.maxPeak <= -89f) "—" else String.format("%.1f dB", s.maxPeak)}\n" +
+            "Saturaciones: ${s.clips}\n" +
+            "Tiempo con señal: ${s.activeMs / 1000} s\n\n" +
+            (if (notes.isEmpty()) "Sin problemas detectados." else notes.joinToString("\n") { "• $it" })
+        dlg().setTitle("Salud · ${s.display}").setMessage(msg)
+            .setPositiveButton("OK", null)
+            .setNeutralButton("Reiniciar") { _, _ -> s.resetHealth(); refreshOverview() }
+            .show()
+    }
+
+    private fun buildOverview(s: Strip) {
+        overview.removeAllViews(); ovFast.clear(); ovMeters.clear(); ovEq = null
+        val accent = mixer.accentFor(0)
+        val isCh = s.kind == Kind.CH
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(6), px(4), px(6), px(6))
+        }
+        overview.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Barra superior
+        val bar = row()
+        bar.addView(chip("✕") { closeOverview() })
+        bar.addView(chip("◀") { stepStrip(s, -1) })
+        val name = TextView(this).apply {
+            textSize = 20f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE)
+            setPadding(px(10), 0, px(10), 0); setSingleLine(true)
+        }
+        bar.addView(name)
+        bar.addView(chip("▶") { stepStrip(s, 1) })
+        bar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val fbChip = chip("", cOrange, Color.BLACK) { if (s.fbHz > 0f) cutStrip(s, s.fbHz) }
+        bar.addView(fbChip)
+        val rtaChip = chip("RTA") {
+            if (engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === s) engine.stopManual() else engine.startManual(s)
+            refreshOverview()
+        }
+        bar.addView(rtaChip)
+        val healthChip = chip("Salud") { showHealth(s) }
+        bar.addView(healthChip)
+        bar.addView(chip("Detalle") { openStripPanel(s) })
+        root.addView(bar)
+        ovFast.add {
+            name.text = "${s.display}  ·  ${s.shortLabel}"
+            val now = System.currentTimeMillis()
+            val fb = s.fbUntil > now && s.fbHz > 0f
+            fbChip.visibility = if (fb) View.VISIBLE else View.GONE
+            if (fb) fbChip.text = "⚠ ${Conv.freqText(s.fbHz)} · Cortar"
+            val on = engine.state == FeedbackEngine.St.MANUAL && engine.manualStrip === s
+            toggleChip(rtaChip, on, "■ RTA", "▶ RTA")
+            val n = s.healthNotes()
+            healthChip.text = if (n.isEmpty()) "Salud ✓" else "Salud ⚠ ${n.size}"
+            setChip(healthChip, if (n.isEmpty()) cBtn else cOrange, if (n.isEmpty()) Color.WHITE else Color.BLACK)
+        }
+
+        val cols = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(cols, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        fun column(title: String, weight: Float): LinearLayout {
+            val c = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundBg(Color.parseColor("#15181F"))
+                setPadding(px(6), px(4), px(6), px(6))
+            }
+            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, weight)
+            lp.setMargins(px(3), px(4), px(3), 0)
+            cols.addView(c, lp)
+            c.addView(TextView(this).apply {
+                text = title; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(accent)
+                gravity = Gravity.CENTER
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            return c
+        }
+
+        // 1) Config
+        val cfg = column("CONFIG", 1f)
+        if (isCh) {
+            val knob = KnobView(this).apply {
+                label = "Gain"; accent = this@MainActivity.cGreen
+                maxStep = 1f / 72f
+                format = { String.format("%+.1f dB", Conv.gainDb(it)) }
+                onChange = { v ->
+                    s.gain = v
+                    sendF(String.format("/headamp/%02d/gain", s.num), v)
+                }
+            }
+            cfg.addView(knob, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            ovFast.add { if (!knob.dragging) { knob.value = s.gain; knob.invalidate() } }
+
+            val ph = chip("+48V")
+            ph.setOnClickListener { toast("Mantén presionado para cambiar el phantom") }
+            ph.setOnLongClickListener { confirmPhantom(s); true }
+            cfg.addView(fullW(ph))
+            ovFast.add { setChip(ph, if (s.phantom) cRed else cBtn, Color.WHITE) }
+
+            val inv = chip("Ø") {
+                s.invert = !s.invert; sendI("${s.base}/preamp/invert", if (s.invert) 1 else 0); refreshOverview()
+            }
+            cfg.addView(fullW(inv))
+            ovFast.add { toggleChip(inv, s.invert, "Ø", "Ø") }
+
+            val lc = chip("LowCut") {
+                s.hpOn = !s.hpOn; sendI("${s.base}/preamp/hpon", if (s.hpOn) 1 else 0); refreshOverview()
+            }
+            cfg.addView(fullW(lc))
+            ovFast.add { toggleChip(lc, s.hpOn, "LowCut", "LowCut") }
+            val hp = HSlider(this).apply {
+                label = "LC"; accent = this@MainActivity.cGreen
+                format = { Conv.freqText(Conv.hpfHz(it)) }
+                onChange = { v -> s.hpf = v; sendF("${s.base}/preamp/hpf", v) }
+            }
+            cfg.addView(hp, sliderLp())
+            ovFast.add { if (!hp.dragging) { hp.value = s.hpf; hp.invalidate() } }
+        } else {
+            cfg.addView(label("Este canal no tiene previo.", 13f))
+        }
+
+        // 2) Gate
+        if (isCh) {
+            val gc = column("GATE", 1.15f)
+            val gOn = chip("Gate") {
+                s.gateOn = !s.gateOn; sendI("${s.base}/gate/on", if (s.gateOn) 1 else 0); refreshOverview()
+            }
+            gc.addView(fullW(gOn))
+            val gg = DynGraph(this).apply { isGate = true; accent = this@MainActivity.cGreen }
+            gc.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            val gThr = HSlider(this).apply {
+                label = "Thr"; format = { String.format("%.1f dB", Conv.gateThr(it)) }
+                onChange = { v -> s.gateThr = v; sendF("${s.base}/gate/thr", v); refreshOverview() }
+            }
+            val gRange = HSlider(this).apply {
+                label = "Range"; format = { String.format("%.0f dB", Conv.gateRange(it)) }
+                onChange = { v -> s.gateRange = v; sendF("${s.base}/gate/range", v); refreshOverview() }
+            }
+            gc.addView(gThr, sliderLp()); gc.addView(gRange, sliderLp())
+            ovFast.add {
+                toggleChip(gOn, s.gateOn, "ON", "OFF")
+                gg.on = s.gateOn; gg.thrDb = Conv.gateThr(s.gateThr); gg.rangeDb = Conv.gateRange(s.gateRange); gg.invalidate()
+                if (!gThr.dragging) { gThr.value = s.gateThr; gThr.invalidate() }
+                if (!gRange.dragging) { gRange.value = s.gateRange; gRange.invalidate() }
+            }
+            ovMeters.add { gg.levelDb = s.meter; gg.invalidate() }
+        }
+
+        // 3) EQ
+        val ec = column("EQ", 2.3f)
+        val eOn = chip("EQ") {
+            s.eqOn = !s.eqOn; sendI("${s.base}/eq/on", if (s.eqOn) 1 else 0); refreshOverview()
+        }
+        ec.addView(fullW(eOn))
+        ovFast.add { toggleChip(eOn, s.eqOn, "ON", "OFF") }
+        val eq = EqView(this)
+        eq.bands = s.bands
+        eq.accent = accent
+        eq.onBandChanged = { i ->
+            val b = s.bands[i]
+            sendF("${s.base}/eq/${i + 1}/f", b.f)
+            sendF("${s.base}/eq/${i + 1}/g", b.g)
+        }
+        eq.onEmptyTap = { openStripPanel(s) }
+        ec.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        ec.addView(label("Arrastra los puntos · toca la gráfica para el detalle", 11f))
+        ovEq = eq
+
+        // 4) Compresor
+        if (isCh) {
+            val cc = column("COMP", 1.15f)
+            val cOn = chip("Comp") {
+                s.dynOn = !s.dynOn; sendI("${s.base}/dyn/on", if (s.dynOn) 1 else 0); refreshOverview()
+            }
+            cc.addView(fullW(cOn))
+            val cg = DynGraph(this).apply { isGate = false; accent = this@MainActivity.cGreen }
+            cc.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            val cThr = HSlider(this).apply {
+                label = "Thr"; format = { String.format("%.1f dB", Conv.dynThr(it)) }
+                onChange = { v -> s.dynThr = v; sendF("${s.base}/dyn/thr", v); refreshOverview() }
+            }
+            val cRatio = HSlider(this).apply {
+                label = "Ratio"; steps = 11
+                format = { Conv.RATIOS[Math.round(it * 11).coerceIn(0, 11)] + ":1" }
+                onChange = { v ->
+                    s.dynRatio = Math.round(v * 11).coerceIn(0, 11)
+                    sendI("${s.base}/dyn/ratio", s.dynRatio); refreshOverview()
+                }
+            }
+            cc.addView(cThr, sliderLp()); cc.addView(cRatio, sliderLp())
+            ovFast.add {
+                toggleChip(cOn, s.dynOn, "ON", "OFF")
+                cg.on = s.dynOn; cg.thrDb = Conv.dynThr(s.dynThr)
+                cg.ratio = Conv.RATIO_VALUES[s.dynRatio.coerceIn(0, 11)]; cg.invalidate()
+                if (!cThr.dragging) { cThr.value = s.dynThr; cThr.invalidate() }
+                if (!cRatio.dragging) { cRatio.value = s.dynRatio / 11f; cRatio.invalidate() }
+            }
+            ovMeters.add { cg.levelDb = s.meter; cg.invalidate() }
+        }
+
+        // 5) Envios
+        val sc = column("ENVÍOS", 1.6f)
+        for (k in 0 until s.sendCount()) {
+            val sl = HSlider(this).apply {
+                accent = if (k < 6) Color.parseColor("#4FA3FF") else Color.parseColor("#B07CFF")
+                format = { Conv.faderText(it) }
+                resetValue = Conv.dbToFader(0f)
+                onChange = { v -> s.sends[k] = v; sendF(String.format("%s/mix/%02d/level", s.base, k + 1), v) }
+            }
+            sc.addView(sl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            ovFast.add {
+                sl.label = if (k < 6) Mix.busName[k].ifBlank { "MON ${k + 1}" } else Mix.fxName[k - 6].ifBlank { "FX ${k - 5}" }
+                if (!sl.dragging) sl.value = s.sends[k]
+                sl.invalidate()
+            }
+        }
+
+        // 6) Fader LR del canal
+        val fc = column("LR", 0.95f)
+        val fader = VFader(this).apply {
+            accent = this@MainActivity.cGreen
+            onChange = { v -> s.fader = v; sendF("${s.base}/mix/fader", v); mixer.invalidate() }
+        }
+        fc.addView(fader, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val fv = label("", 13f, Color.WHITE).apply { gravity = Gravity.CENTER }
+        fc.addView(fv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val mute = chip("MUTE") { toggleMute(s); refreshOverview() }
+        val solo = chip("SOLO") { toggleSolo(s); refreshOverview() }
+        fc.addView(fullW(mute)); fc.addView(fullW(solo))
+        ovFast.add {
+            if (!fader.dragging) { fader.value = s.fader; fader.invalidate() }
+            fv.text = Conv.faderText(s.fader)
+            setChip(mute, if (!s.on) Color.parseColor("#E53935") else cBtn, Color.WHITE)
+            setChip(solo, if (s.solo) Color.parseColor("#FFD23F") else cBtn, if (s.solo) Color.BLACK else Color.WHITE)
+        }
+        ovMeters.add { fader.meterDb = s.meter; fader.invalidate() }
+
+        refreshOverview()
     }
 }

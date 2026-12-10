@@ -27,6 +27,7 @@ class EqView(ctx: Context) : View(ctx) {
     var accent = Color.parseColor("#3DDC84")
     var onBandChanged: ((Int) -> Unit)? = null
     var onSelect: ((Int) -> Unit)? = null
+    var onEmptyTap: (() -> Unit)? = null
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#8A93A6"); textSize = 10f * resources.displayMetrics.density }
@@ -155,7 +156,11 @@ class EqView(ctx: Context) : View(ctx) {
     private var dragging = -1
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val bs = bands ?: return false
+        val bs = bands
+        if (bs == null) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN && onEmptyTap != null) { onEmptyTap?.invoke(); return true }
+            return false
+        }
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 var best = -1; var bestD = 40 * d
@@ -174,6 +179,7 @@ class EqView(ctx: Context) : View(ctx) {
                     invalidate()
                     return true
                 }
+                if (onEmptyTap != null) { onEmptyTap?.invoke(); return true }
                 return false
             }
             MotionEvent.ACTION_MOVE -> {
