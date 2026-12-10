@@ -24,15 +24,31 @@ jobs:
           gradle-version: '8.9'
 
       - name: Llave de firma
-        run: echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/mixmc.p12"
+        env:
+          KS: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/mixmc.p12"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/mixmc.p12" >> "$GITHUB_ENV"
+            echo "SIGNED=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Faltan los Secrets KEYSTORE_B64 y KEY_PASS: se compila de prueba y no se publica."
+          fi
 
       - name: Compilar APK
         env:
-          KEYSTORE_FILE: ${{ runner.temp }}/mixmc.p12
           KEY_PASS: ${{ secrets.KEY_PASS }}
         run: gradle assembleRelease --no-daemon --stacktrace
 
+      - name: APK de prueba (sin firma fija)
+        if: env.SIGNED != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MixMC-prueba
+          path: app/build/outputs/apk/release/*.apk
+
       - name: Publicar version
+        if: env.SIGNED == '1'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
