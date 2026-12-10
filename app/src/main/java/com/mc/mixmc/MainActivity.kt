@@ -1436,7 +1436,7 @@ class MainActivity : Activity() {
 
     private fun buildOverview(s: Strip) {
         overview.removeAllViews(); ovFast.clear(); ovMeters.clear(); ovEq = null
-        val accent = mixer.accentFor(0)
+        val acc = mixer.accentFor(0)
         val isCh = s.kind == Kind.CH
 
         val root = LinearLayout(this).apply {
@@ -1493,7 +1493,7 @@ class MainActivity : Activity() {
             lp.setMargins(px(3), px(4), px(3), 0)
             cols.addView(c, lp)
             c.addView(TextView(this).apply {
-                text = title; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(accent)
+                text = title; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(acc)
                 gravity = Gravity.CENTER
             }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             return c
@@ -1578,7 +1578,7 @@ class MainActivity : Activity() {
         ovFast.add { toggleChip(eOn, s.eqOn, "ON", "OFF") }
         val eq = EqView(this)
         eq.bands = s.bands
-        eq.accent = accent
+        eq.accent = acc
         eq.onBandChanged = { i ->
             val b = s.bands[i]
             sendF("${s.base}/eq/${i + 1}/f", b.f)
