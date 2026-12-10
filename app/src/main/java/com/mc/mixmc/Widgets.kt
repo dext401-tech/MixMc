@@ -37,9 +37,12 @@ class KnobView(ctx: Context) : View(ctx) {
     var accent = Color.parseColor("#3DDC84")
     var maxStep = 0.02f
     var steps = 0 // >0 = valores discretos
+    var maxRadiusDp = 30f
     var onChange: ((Float) -> Unit)? = null
+    var onDoubleTap: (() -> Unit)? = null
     var dragging = false
         private set
+    private val dbl = DoubleTap()
 
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val t = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
@@ -50,22 +53,28 @@ class KnobView(ctx: Context) : View(ctx) {
 
     override fun onDraw(c: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
-        t.color = Color.WHITE; t.textSize = min(13 * d, w / 6f)
-        c.drawText(label, w / 2, 14 * d, t)
-        val rad = min(w, h - 44 * d) / 2 - 4 * d
-        if (rad < 8 * d) return
-        val cx = w / 2; val cy = 20 * d + rad + 2 * d
+        val ts = min(12 * d, w / 6f)
+        val rad = min(min(w / 2 - 6 * d, (h - ts * 2 - 14 * d) / 2), maxRadiusDp * d)
+        if (rad < 6 * d) return
+        val total = ts + 6 * d + rad * 2 + 6 * d + ts
+        val top = (h - total) / 2
+        t.color = Color.parseColor("#C8CED8"); t.textSize = ts
+        c.drawText(label, w / 2, top + ts, t)
+        val cx = w / 2; val cy = top + ts + 6 * d + rad
         r.set(cx - rad, cy - rad, cx + rad, cy + rad)
-        p.style = Paint.Style.STROKE; p.strokeWidth = 6 * d; p.strokeCap = Paint.Cap.ROUND
-        p.color = 0xFF262B35.toInt()
+        p.style = Paint.Style.STROKE; p.strokeWidth = 4 * d; p.strokeCap = Paint.Cap.ROUND
+        p.color = 0xFF2E333D.toInt()
         c.drawArc(r, 135f, 270f, false, p)
         p.color = accent
         c.drawArc(r, 135f, 270f * value.coerceIn(0f, 1f), false, p)
+        p.style = Paint.Style.FILL; p.color = 0xFF14171C.toInt()
+        c.drawCircle(cx, cy, rad - 6 * d, p)
         val ang = Math.toRadians((135f + 270f * value).toDouble())
-        p.color = Color.WHITE; p.strokeWidth = 3 * d
-        c.drawLine(cx, cy, cx + (rad * 0.8f * cos(ang)).toFloat(), cy + (rad * 0.8f * sin(ang)).toFloat(), p)
-        t.textSize = min(13 * d, w / 6f); t.color = Color.WHITE
-        c.drawText(format(value), cx, cy + rad + 18 * d, t)
+        p.style = Paint.Style.STROKE; p.color = Color.WHITE; p.strokeWidth = 2.5f * d
+        c.drawLine(cx + (rad * 0.2f * cos(ang)).toFloat(), cy + (rad * 0.2f * sin(ang)).toFloat(),
+            cx + ((rad - 8 * d) * cos(ang)).toFloat(), cy + ((rad - 8 * d) * sin(ang)).toFloat(), p)
+        t.color = Color.WHITE; t.textSize = ts
+        c.drawText(format(value), cx, cy + rad + 6 * d + ts, t)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -84,7 +93,12 @@ class KnobView(ctx: Context) : View(ctx) {
                 }
                 lastY = e.y
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP -> {
+                if (!dragging && onDoubleTap != null && dbl.tap()) onDoubleTap?.invoke()
+                dragging = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            MotionEvent.ACTION_CANCEL -> {
                 dragging = false
                 parent?.requestDisallowInterceptTouchEvent(false)
             }

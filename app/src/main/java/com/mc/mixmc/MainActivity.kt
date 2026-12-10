@@ -81,7 +81,8 @@ class MainActivity : Activity() {
     private val found = LinkedHashMap<String, String>()
     private var onFoundChanged: (() -> Unit)? = null
 
-    data class Tab(val name: String, val ids: List<Int>?, val scrollTo: Int, val custom: Boolean)
+    data class Tab(val name: String, val ids: List<Int>?, val scrollTo: Int, val custom: Boolean,
+                   val from: Int = -1, val to: Int = -1, val key: String? = null)
 
     private val tabs = ArrayList<Tab>()
     private var currentTab = 0
@@ -377,18 +378,21 @@ class MainActivity : Activity() {
 
     private fun tabStripIds(t: Tab): List<Int> = when {
         t.ids != null -> t.ids
-        t.name == "1-8" -> (0..7).toList()
-        t.name == "9-16" -> (8..15).toList()
-        t.name == "Aux/FX" -> (16..20).toList()
+        t.from >= 0 -> (t.from..t.to).toList()
         else -> (0..20).toList()
     }
+
+    private fun rangeName(f: Int, t: Int) = if (f == 16 && t == 20) "Aux/FX" else "${f + 1}-${t + 1}"
 
     private fun loadTabs() {
         tabs.clear()
         tabs.add(Tab("Todos", null, -1, false))
-        tabs.add(Tab("1-8", null, 0, false))
-        tabs.add(Tab("9-16", null, 8, false))
-        tabs.add(Tab("Aux/FX", null, 16, false))
+        for ((key, def) in listOf("rangoA" to "0-7", "rangoB" to "8-15", "rangoC" to "16-20")) {
+            val v = (prefs.getString(key, def) ?: def).split("-")
+            val f = (v.getOrNull(0)?.toIntOrNull() ?: 0).coerceIn(0, 20)
+            val t = (v.getOrNull(1)?.toIntOrNull() ?: f).coerceIn(f, 20)
+            tabs.add(Tab(rangeName(f, t), null, f, false, f, t, key))
+        }
         val raw = prefs.getString("tabs", "") ?: ""
         for (line in raw.split("\n")) {
             val parts = line.split("|")
@@ -409,6 +413,7 @@ class MainActivity : Activity() {
         for ((i, t) in tabs.withIndex()) {
             val v = chip(t.name) { selectTab(i) }
             if (t.custom) v.setOnLongClickListener { editTabMenu(i); true }
+            else if (t.key != null) v.setOnLongClickListener { editRange(i); true }
             tabBar.addView(v)
             tabViews.add(v)
         }
@@ -450,8 +455,13 @@ class MainActivity : Activity() {
         currentTab = i
         applyVisible()
         val t = tabs[i]
-        if (t.custom) mixer.scrollPx = 0f
-        else if (t.scrollTo >= 0) mixer.scrollToStrip(Mix.strips[t.scrollTo])
+        if (t.custom) {
+            mixer.fitTo(mixer.visible.size, 0)
+        } else if (t.from >= 0) {
+            val ids = (t.from..t.to).map { Mix.strips[it] }.filter { mixer.visible.contains(it) }
+            val start = if (ids.isEmpty()) 0 else mixer.visible.indexOf(ids.first())
+            mixer.fitTo(ids.size, start)
+        }
         styleTabs()
         mixer.invalidate()
     }
@@ -495,6 +505,34 @@ class MainActivity : Activity() {
                 saveTabs(); rebuildTabs(); selectTab(tabs.size - 1)
             }
         }
+    }
+
+    private fun editRange(i: Int) {
+        val t = tabs[i]
+        val key = t.key ?: return
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(18), px(8), px(18), px(8)) }
+        box.addView(label("Canales 1-16, 17 = Aux, 18-21 = retornos FX 1-4", 13f))
+        box.addView(label("Del canal:", 14f, Color.WHITE))
+        val e1 = EditText(this).apply { setText("${t.from + 1}"); inputType = InputType.TYPE_CLASS_NUMBER }
+        box.addView(e1)
+        box.addView(label("Al canal:", 14f, Color.WHITE))
+        val e2 = EditText(this).apply { setText("${t.to + 1}"); inputType = InputType.TYPE_CLASS_NUMBER }
+        box.addView(e2)
+        box.addView(label("Los canales se hacen más angostos para que quepan todos en la pantalla."))
+        dlg().setTitle("Rango de la pestaña").setView(box)
+            .setPositiveButton("Guardar") { _, _ ->
+                val f = (e1.text.toString().toIntOrNull() ?: 1) - 1
+                val to = (e2.text.toString().toIntOrNull() ?: 1) - 1
+                if (f !in 0..20 || to !in 0..20 || f > to) { toast("Rango no válido (1 a 21)"); return@setPositiveButton }
+                prefs.edit().putString(key, "$f-$to").apply()
+                loadTabs(); rebuildTabs(); selectTab(i)
+            }
+            .setNeutralButton("Restablecer") { _, _ ->
+                prefs.edit().remove(key).apply()
+                loadTabs(); rebuildTabs(); selectTab(i)
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun editTabMenu(i: Int) {
@@ -1502,9 +1540,59 @@ class MainActivity : Activity() {
         k.label = name; k.format = fmt; k.steps = steps; k.maxStep = maxStep
         k.accent = cGreen
         k.onChange = { v -> set(v) }
+        k.onDoubleTap = { showValueBar(name, get, set, fmt, steps, maxStep) }
         row.addView(k, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         ovFast.add { if (!k.dragging) { k.value = get(); k.invalidate() } }
         return k
+    }
+
+    private var valueBar: View? = null
+
+    private fun closeValueBar() {
+        valueBar?.let { overview.removeView(it) }
+        valueBar = null
+    }
+
+    /** Barra horizontal grande para ajustar un valor con precision (doble toque en una perilla). */
+    private fun showValueBar(name: String, get: () -> Float, set: (Float) -> Unit, fmt: (Float) -> String, steps: Int, maxStep: Float) {
+        closeValueBar()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(0x66000000)
+            isClickable = true
+            setOnClickListener { closeValueBar() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.parseColor("#1C2029"), 14)
+            setPadding(px(14), px(10), px(14), px(12))
+            elevation = 20 * dp
+            isClickable = true
+        }
+        val title = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) }
+        val head = row()
+        head.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(chip("✓ Listo", cGreen, Color.BLACK) { closeValueBar() })
+        card.addView(head)
+        val st = if (steps > 0) 1f / steps else if (maxStep <= 0.02f) maxStep else 0.01f
+        val sl = HSlider(this)
+        sl.accent = cGreen
+        sl.steps = steps
+        sl.value = get()
+        fun applyV(v: Float) {
+            set(v); title.text = "$name: ${fmt(v)}"; refreshOverview()
+        }
+        sl.onChange = { v -> applyV(v) }
+        title.text = "$name: ${fmt(get())}"
+        val r = row()
+        r.addView(chip("  −  ") { sl.value = (sl.value - st).coerceIn(0f, 1f); sl.invalidate(); applyV(sl.value) })
+        r.addView(sl, LinearLayout.LayoutParams(0, px(56), 1f))
+        r.addView(chip("  +  ") { sl.value = (sl.value + st).coerceIn(0f, 1f); sl.invalidate(); applyV(sl.value) })
+        card.addView(r)
+        val w = if (overview.width > 0) (overview.width * 0.8f).toInt() else ViewGroup.LayoutParams.MATCH_PARENT
+        scrim.addView(card, FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            .apply { bottomMargin = px(16) })
+        overview.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        valueBar = scrim
     }
 
     private fun addToggle(parent: LinearLayout, text: String, get: () -> Boolean, set: (Boolean) -> Unit, full: Boolean = true): TextView {
@@ -1550,7 +1638,7 @@ class MainActivity : Activity() {
     // ---- Construccion
 
     private fun buildOverview(s: Strip) {
-        overview.removeAllViews(); ovFast.clear(); ovMeters.clear(); ovEq = null
+        overview.removeAllViews(); ovFast.clear(); ovMeters.clear(); ovEq = null; valueBar = null
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(px(6), px(4), px(6), px(6))
@@ -1679,11 +1767,12 @@ class MainActivity : Activity() {
             ovMeters.add { gg.levelDb = s.meter; gg.invalidate() }
         }
 
-        val ec = box(content, "EQ", 2.2f) { setOvTab(4) }
+        val ec = box(content, "EQ", 1.1f) { setOvTab(4) }
         addToggle(ec, "EQ", { s.eqOn }, { v -> s.eqOn = v; sendI("${s.base}/eq/on", if (v) 1 else 0) })
         val eq = EqView(this)
         eq.bands = s.bands
-        eq.accent = cGreen
+        eq.showLabels = false
+        if (isCh) ovFast.add { eq.lowCutHz = Conv.hpfHz(s.hpf); eq.lowCutOn = s.hpOn }
         eq.onBandChanged = { i ->
             val b = s.bands[i]
             sendF("${s.base}/eq/${i + 1}/f", b.f)
@@ -1815,24 +1904,29 @@ class MainActivity : Activity() {
 
     private fun pageEq(s: Strip, content: LinearLayout) {
         val b = s.base
-        val left = box(content, null, 2.4f)
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        left.addView(top)
-        addCycle(top, "EQ OFF", "EQ ON", { if (s.eqOn) 1 else 0 }, { i -> s.eqOn = i == 1; sendI("$b/eq/on", i) })
+        val isCh = s.kind == Kind.CH
+
+        // Columna izquierda
+        val left = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundBg(Color.parseColor("#15181F"))
+            setPadding(px(6), px(6), px(6), px(6))
+        }
+        content.addView(left, LinearLayout.LayoutParams(px(if (isTablet) 140 else 116), ViewGroup.LayoutParams.MATCH_PARENT)
+            .apply { setMargins(px(3), px(4), px(3), 0) })
+        addToggle(left, "EQ", { s.eqOn }, { v -> s.eqOn = v; sendI("$b/eq/on", if (v) 1 else 0) })
+        if (isCh) addToggle(left, "LowCut", { s.hpOn }, { v -> s.hpOn = v; sendI("$b/preamp/hpon", if (v) 1 else 0) })
         val follow = chip("RTA") {
             rtaFollow = !rtaFollow
             if (rtaFollow) { if (!manualOn(s)) engine.startManual(s) } else if (manualOn(s)) engine.stopManual()
             refreshOverview()
         }
-        follow.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(px(2), px(2), px(2), px(2)) }
-        top.addView(follow)
-        ovFast.add { toggleChip(follow, manualOn(s), "RTA Follow ✓", "RTA Follow") }
-
-        // Frecuencias que anillan (ring-out) con corte en un toque
-        val ringScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val rings = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        left.addView(fullW(follow))
+        ovFast.add { toggleChip(follow, manualOn(s), "RTA ✓", "RTA") }
+        val ringScroll = ScrollView(this)
+        val rings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ringScroll.addView(rings)
-        left.addView(ringScroll)
+        left.addView(ringScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         var ringsKey = "-"
         ovFast.add {
             val on = manualOn(s)
@@ -1841,15 +1935,16 @@ class MainActivity : Activity() {
                 ringsKey = key
                 rings.removeAllViews()
                 if (on) {
-                    if (engine.manualRings.isEmpty()) rings.addView(label("Ring-out: sube el fader poco a poco; aquí salen las frecuencias que anillen.", 12f))
-                    for (hz in engine.manualRings.toList()) rings.addView(chip("✂ ${Conv.freqText(hz)}", cOrange, Color.BLACK) { cutStrip(s, hz) })
+                    if (engine.manualRings.isEmpty()) rings.addView(label("Ring-out: sube el fader poco a poco.", 11f))
+                    for (hz in engine.manualRings.toList()) rings.addView(fullW(chip("✂ ${Conv.freqText(hz)}", cOrange, Color.BLACK) { cutStrip(s, hz) }))
                 }
             }
         }
 
+        // Grafica + barra de banda
+        val center = box(content, null, 1f)
         val eq = EqView(this)
         eq.bands = s.bands
-        eq.accent = cGreen
         eq.selected = ovBand
         eq.onSelect = { i -> ovBand = i; refreshOverview() }
         eq.onBandChanged = { i ->
@@ -1858,31 +1953,39 @@ class MainActivity : Activity() {
             sendF("$b/eq/${i + 1}/g", bd.g)
             refreshOverview()
         }
-        left.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (isCh) {
+            eq.onLowCut = { hz -> s.hpf = Conv.hpfF(hz); sendF("$b/preamp/hpf", s.hpf) }
+            ovFast.add { eq.lowCutHz = Conv.hpfHz(s.hpf); eq.lowCutOn = s.hpOn }
+        }
+        center.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         ovEq = eq
-        ovFast.add { eq.selected = ovBand }
+        ovFast.add { eq.selected = ovBand; eq.invalidate() }
 
-        val ctl = box(content, null, 1.1f)
-        val br = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        ctl.addView(br)
-        br.addView(chip("◀") { ovBand = (ovBand + 3) % 4; refreshOverview() })
-        val bl = TextView(this).apply { textSize = 16f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; setTypeface(null, Typeface.BOLD) }
-        br.addView(bl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        br.addView(chip("▶") { ovBand = (ovBand + 1) % 4; refreshOverview() })
-        ovFast.add { bl.text = "Banda ${ovBand + 1}" }
-
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        center.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 112 else 92)))
+        bar.addView(chip("◀") { ovBand = (ovBand + 3) % 4; refreshOverview() })
         fun band() = s.bands[ovBand]
-        val r1 = krow(ctl)
-        addKnob(r1, "Tipo", { band().type / 5f }, { v ->
-            band().type = Math.round(v * 5); sendI("$b/eq/${ovBand + 1}/type", band().type); refreshOverview()
-        }, { Conv.EQ_TYPES[Math.round(it * 5).coerceIn(0, 5)] }, steps = 5, maxStep = 0.05f)
-        addKnob(r1, "Freq", { band().f }, { v -> band().f = v; sendF("$b/eq/${ovBand + 1}/f", v); eq.invalidate() },
+        val typeNames = arrayOf("Low Cut", "Low Shelf", "PEQ", "VEQ", "High Shelf", "High Cut")
+        val typeChip = chip("PEQ") {
+            dlg().setTitle("Tipo de la banda ${ovBand + 1}")
+                .setItems(typeNames) { _, which ->
+                    band().type = which
+                    sendI("$b/eq/${ovBand + 1}/type", which)
+                    refreshOverview()
+                }
+                .show()
+        }
+        bar.addView(typeChip)
+        ovFast.add { typeChip.text = "B${ovBand + 1} · ${typeNames.getOrElse(band().type) { "?" }} ▾" }
+        val knobs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bar.addView(knobs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        addKnob(knobs, "Freq", { band().f }, { v -> band().f = v; sendF("$b/eq/${ovBand + 1}/f", v); eq.invalidate() },
             { Conv.freqText(Conv.eqFreq(it)) }, maxStep = 0.008f)
-        val r2 = krow(ctl)
-        addKnob(r2, "Q", { band().q }, { v -> band().q = v; sendF("$b/eq/${ovBand + 1}/q", v); eq.invalidate() },
+        addKnob(knobs, "Q", { band().q }, { v -> band().q = v; sendF("$b/eq/${ovBand + 1}/q", v); eq.invalidate() },
             { String.format("%.1f", Conv.eqQ(it)) }, maxStep = 0.015f)
-        addKnob(r2, "Gain", { band().g }, { v -> band().g = v; sendF("$b/eq/${ovBand + 1}/g", v); eq.invalidate() },
+        addKnob(knobs, "Gain", { band().g }, { v -> band().g = v; sendF("$b/eq/${ovBand + 1}/g", v); eq.invalidate() },
             { val t = band().type; if (t == 0 || t == 5) "—" else String.format("%+.1f dB", Conv.eqGain(it)) }, maxStep = 1f / 60f)
+        bar.addView(chip("▶") { ovBand = (ovBand + 1) % 4; refreshOverview() })
     }
 
     // ---- Compresor

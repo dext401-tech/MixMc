@@ -6,12 +6,11 @@ import kotlin.math.max
 
 enum class Kind { CH, AUX, FXR }
 
-class Band {
-    var type = 2
-    var f = 0.5f
-    var g = 0.5f
-    var q = 0.5f
-}
+class Band(var type: Int = 2, var f: Float = 0.5f, var g: Float = 0.5f, var q: Float = 0.5f)
+
+/** Valores de inicio repartidos (graves, medios, agudos) mientras no se lee la consola. */
+private val DEF4 = floatArrayOf(125f, 500f, 2000f, 8000f)
+private val DEF6 = floatArrayOf(80f, 250f, 630f, 1600f, 4000f, 10000f)
 
 class Strip(val kind: Kind, val num: Int, val id: Int) {
     var name = ""
@@ -24,7 +23,7 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
     var gain = 0f
     var phantom = false
     var eqOn = true
-    val bands = Array(4) { Band() }
+    val bands = Array(4) { Band(f = Conv.eqFreqF(DEF4[it]), q = Conv.eqQF(2f)) }
     var dynOn = false
     var dynThr = 1f
     var dynRatio = 3
@@ -37,6 +36,8 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
 
     // En vivo
     var meter = -90f
+    var peakHold = -90f
+    var peakTime = 0L
     var clipUntil = 0L
     var warnUntil = 0L
     var fbHz = 0f
@@ -125,7 +126,7 @@ object Mix {
     val busName = Array(6) { "" }
     val busMeter = FloatArray(6) { -90f }
     val busTap = IntArray(6) { 3 }
-    val busBands = Array(6) { Array(6) { Band() } }
+    val busBands = Array(6) { Array(6) { Band(f = Conv.eqFreqF(DEF6[it]), q = Conv.eqQF(2f)) } }
     val fxFader = FloatArray(4)
     val fxOn = BooleanArray(4) { true }
     val fxName = Array(4) { "" }
@@ -356,6 +357,7 @@ object Mix {
     fun updateAlerts(now: Long, dtMs: Long) {
         for (s in strips) {
             val d = s.meter
+            if (d >= s.peakHold || now - s.peakTime > 2000) { s.peakHold = d; s.peakTime = now }
             if (d >= CLIP_DB) {
                 s.clipUntil = now + 2000
                 if (!s.wasClip) { s.clips++; s.wasClip = true }

@@ -40,7 +40,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
     private val soloH get() = 28 * d
     private val gap get() = 4 * d
     private val valueH get() = 22 * d
-    private val faderTop get() = headerH + muteH + soloH + gap * 4 + 10 * d
+    private val faderTop get() = headerH + muteH + soloH + gap * 4 + 26 * d
     private val faderBottom get() = height - valueH - 14 * d
     private val masterW get() = max(stripW * 1.3f, 92 * d)
     private val stripsAreaW get() = width - masterW
@@ -95,6 +95,19 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
 
     fun clampScroll() {
         scrollPx = scrollPx.coerceIn(0f, maxScroll())
+    }
+
+    /** Ajusta el ancho para que quepan exactos [count] canales, empezando en [startIdx]. */
+    fun fitTo(count: Int, startIdx: Int) {
+        if (width == 0) { post { fitTo(count, startIdx) }; return }
+        val n = count.coerceAtLeast(1)
+        var sw = (width - 92 * d) / n
+        if (sw * 1.3f > 92 * d) sw = width / (n + 1.3f)
+        stripW = sw.coerceIn(26 * d, 170 * d)
+        scroller.forceFinished(true)
+        scrollPx = startIdx * stripW
+        clampScroll()
+        invalidate()
     }
 
     fun scrollToStrip(s: Strip) {
@@ -200,7 +213,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         text.textAlign = Paint.Align.LEFT
     }
 
-    private fun drawFader(c: Canvas, x0: Float, w: Float, value: Float, meterDb: Float, accent: Int, showScale: Boolean) {
+    private fun drawFader(c: Canvas, x0: Float, w: Float, value: Float, meterDb: Float, accent: Int, showScale: Boolean, peakDb: Float = -999f) {
         val top = faderTop; val bottom = faderBottom
         val trackX = x0 + w * 0.42f
         val meterX = x0 + w * 0.74f
@@ -233,6 +246,34 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         if (frac > 0f) {
             fill.color = meterColor(meterDb)
             c.drawRect(meterX, bottom - frac * (bottom - top), meterX + mw, bottom, fill)
+        }
+        // Escala del medidor (dB de entrada)
+        if (w >= 96 * d) {
+            text.textSize = 8.5f * d; text.color = Color.parseColor("#7C8598"); text.textAlign = Paint.Align.LEFT
+            for (m in intArrayOf(0, -6, -12, -18, -30, -40)) {
+                val y = bottom - ((m + 60f) / 60f) * (bottom - top)
+                fill.color = Color.parseColor("#3A404C")
+                c.drawRect(meterX + mw, y - 0.5f * d, meterX + mw + 3 * d, y + 0.5f * d, fill)
+                c.drawText("$m", meterX + mw + 4 * d, y + 3 * d, text)
+            }
+        }
+        // Lectura digital del pico (ultimos 2 s)
+        if (peakDb > -998f) {
+            val txt = if (peakDb <= -89f) "—" else String.format("%.1f", peakDb)
+            text.textSize = min(11 * d, w / 4.2f); text.textAlign = Paint.Align.CENTER
+            val bw = min(w - 8 * d, text.measureText("-00.0") + 8 * d)
+            val cy = top - 13 * d
+            rect.set(x0 + w / 2 - bw / 2, cy - 9 * d, x0 + w / 2 + bw / 2, cy + 7 * d)
+            fill.color = Color.parseColor("#05070A")
+            c.drawRoundRect(rect, 3 * d, 3 * d, fill)
+            text.color = when {
+                peakDb >= -6f -> Color.parseColor("#FF3B3B")
+                peakDb >= -18f -> Color.parseColor("#FFD23F")
+                peakDb <= -89f -> Color.parseColor("#5A6070")
+                else -> Color.parseColor("#3DDC84")
+            }
+            c.drawText(txt, x0 + w / 2, cy + 3 * d, text)
+            text.textAlign = Paint.Align.LEFT
         }
 
         // Perilla del fader
@@ -273,7 +314,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
 
         val value = Mix.stripValue(s)
         val canSend = Mix.stripAddr(s) != null
-        drawFader(c, x0, w, if (canSend) value else 0f, s.meter, if (s.on) accent else Color.parseColor("#777777"), true)
+        drawFader(c, x0, w, if (canSend) value else 0f, s.meter, if (s.on) accent else Color.parseColor("#777777"), true, s.peakHold)
 
         // Valor
         text.color = if (canSend) Color.WHITE else Color.parseColor("#555B66")
