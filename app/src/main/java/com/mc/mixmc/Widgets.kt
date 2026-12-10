@@ -36,6 +36,7 @@ class KnobView(ctx: Context) : View(ctx) {
     var format: (Float) -> String = { "" }
     var accent = Color.parseColor("#3DDC84")
     var maxStep = 0.02f
+    var steps = 0 // >0 = valores discretos
     var onChange: ((Float) -> Unit)? = null
     var dragging = false
         private set
@@ -45,14 +46,15 @@ class KnobView(ctx: Context) : View(ctx) {
     private val r = RectF()
     private var lastY = 0f
     private var downY = 0f
+    private var raw = 0f
 
     override fun onDraw(c: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
-        t.color = Color.WHITE; t.textSize = 13 * d
-        c.drawText(label, w / 2, 16 * d, t)
-        val rad = min(w, h - 50 * d) / 2 - 6 * d
+        t.color = Color.WHITE; t.textSize = min(13 * d, w / 6f)
+        c.drawText(label, w / 2, 14 * d, t)
+        val rad = min(w, h - 44 * d) / 2 - 4 * d
         if (rad < 8 * d) return
-        val cx = w / 2; val cy = 22 * d + rad + 4 * d
+        val cx = w / 2; val cy = 20 * d + rad + 2 * d
         r.set(cx - rad, cy - rad, cx + rad, cy + rad)
         p.style = Paint.Style.STROKE; p.strokeWidth = 6 * d; p.strokeCap = Paint.Cap.ROUND
         p.color = 0xFF262B35.toInt()
@@ -62,21 +64,22 @@ class KnobView(ctx: Context) : View(ctx) {
         val ang = Math.toRadians((135f + 270f * value).toDouble())
         p.color = Color.WHITE; p.strokeWidth = 3 * d
         c.drawLine(cx, cy, cx + (rad * 0.8f * cos(ang)).toFloat(), cy + (rad * 0.8f * sin(ang)).toFloat(), p)
-        t.textSize = 14 * d; t.color = Color.WHITE
-        c.drawText(format(value), cx, cy + rad + 22 * d, t)
+        t.textSize = min(13 * d, w / 6f); t.color = Color.WHITE
+        c.drawText(format(value), cx, cy + rad + 18 * d, t)
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                lastY = e.y; downY = e.y; dragging = false
+                lastY = e.y; downY = e.y; dragging = false; raw = value
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!dragging && abs(e.y - downY) > 6 * d) dragging = true
                 if (dragging) {
                     val dv = ((lastY - e.y) / (220 * d)).coerceIn(-maxStep, maxStep)
-                    val nv = (value + dv).coerceIn(0f, 1f)
+                    raw = (raw + dv).coerceIn(0f, 1f)
+                    val nv = if (steps > 0) Math.round(raw * steps).toFloat() / steps else raw
                     if (nv != value) { value = nv; onChange?.invoke(nv); invalidate() }
                 }
                 lastY = e.y

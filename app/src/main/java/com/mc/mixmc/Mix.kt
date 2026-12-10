@@ -388,10 +388,15 @@ object Mix {
                 l.add("$b/dyn/on"); l.add("$b/dyn/thr"); l.add("$b/dyn/ratio")
                 l.add("$b/gate/on"); l.add("$b/gate/thr"); l.add("$b/gate/range")
                 l.add("$b/preamp/invert"); l.add("$b/preamp/hpon"); l.add("$b/preamp/hpf")
+                for (x in listOf("preamp/rtntrim", "preamp/rtnsw", "grp/mute", "grp/dca", "insert/on", "insert/fxslot",
+                    "gate/mode", "gate/attack", "gate/hold", "gate/release", "gate/filter/on", "gate/filter/f",
+                    "dyn/mode", "dyn/det", "dyn/env", "dyn/knee", "dyn/mgain", "dyn/attack", "dyn/hold", "dyn/release",
+                    "dyn/mix", "dyn/auto", "dyn/filter/on", "dyn/filter/f")) l.add("$b/$x")
                 l.add(String.format("/headamp/%02d/gain", s.num))
                 l.add(String.format("/headamp/%02d/phantom", s.num))
-                if (s.num == 1) for (k in 1..6) l.add(String.format("%s/mix/%02d/tap", b, k))
             }
+            if (s.kind != Kind.FXR) for (k in 1..10) l.add(String.format("%s/mix/%02d/tap", b, k))
+            l.add("$b/mix/pan"); l.add("$b/mix/lr")
             l.add(String.format("/-stat/solosw/%02d", s.soloIdx))
         }
         l.add("/lr/mix/fader"); l.add("/lr/mix/on")
