@@ -16,6 +16,7 @@ class XAirClient(private val onMsg: (OscMessage, InetAddress) -> Unit) {
     @Volatile var host: InetAddress? = null
     @Volatile var lastRx = 0L
     @Volatile var wantRta = false
+    @Volatile var wantGr = false
 
     private var socket: DatagramSocket? = null
     @Volatile private var running = false
@@ -120,6 +121,7 @@ class XAirClient(private val onMsg: (OscMessage, InetAddress) -> Unit) {
         send("/xremote")
         send("/meters", "/meters/1")
         if (wantRta) send("/meters", "/meters/4")
+        if (wantGr) send("/meters", "/meters/5")
     }
 
     fun requestRtaNow() {

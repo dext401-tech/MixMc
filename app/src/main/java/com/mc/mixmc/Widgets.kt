@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
@@ -321,5 +322,241 @@ class VFader(ctx: Context) : View(ctx) {
             }
         }
         return true
+    }
+}
+
+/**
+ * Grafica interactiva de compresor / gate: curva con knee, zona de accion sombreada,
+ * punto en vivo con estela, threshold arrastrable y medidor de reduccion (GR).
+ */
+class DynView(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+    var isGate = false
+    var on = false
+    var thrDb = -20f
+    var ratio = 4f
+    var kneeDb = 0f
+    var rangeDb = 60f
+    var gateMode = 3 // 0 Exp2, 1 Exp3, 2 Exp4, 3 Gate, 4 Duck
+    var grDb = 0f
+    var grReal = false
+    var compact = false
+    var accent = Color.parseColor("#3DDC84")
+    var onThreshold: ((Float) -> Unit)? = null
+
+    private val minDb get() = if (isGate) -80f else -60f
+    private val trail = FloatArray(28) { -120f }
+    private var ti = 0
+    var levelDb = -120f
+        private set
+
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val t = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+    private val r = RectF()
+    private val g = RectF()
+
+    fun pushLevel(db: Float) {
+        levelDb = db
+        trail[ti] = db
+        ti = (ti + 1) % trail.size
+        invalidate()
+    }
+
+    fun out(i: Float): Float {
+        if (isGate) {
+            if (gateMode == 4) return if (i >= thrDb) i - rangeDb else i
+            if (i >= thrDb) return i
+            val floor = i - rangeDb
+            return if (gateMode >= 3) floor else max(floor, thrDb + (i - thrDb) * (gateMode + 2))
+        }
+        val k = kneeDb
+        if (k <= 0.01f) return if (i <= thrDb) i else thrDb + (i - thrDb) / ratio
+        val lo = thrDb - k / 2; val hi = thrDb + k / 2
+        return when {
+            i < lo -> i
+            i > hi -> thrDb + (i - thrDb) / ratio
+            else -> i + (1f / ratio - 1f) * (i - lo) * (i - lo) / (2f * k)
+        }
+    }
+
+    fun estimatedGr(): Float = max(0f, levelDb - out(levelDb)).coerceAtMost(60f)
+
+    private fun layoutG() {
+        val meterW = if (compact) 0f else 22 * d
+        val s = min(width - meterW - 6 * d, height.toFloat() - 4 * d)
+        val x0 = (width - meterW - s) / 2
+        g.set(x0, (height - s) / 2, x0 + s, (height + s) / 2)
+    }
+
+    private fun px(db: Float) = g.left + g.width() * ((db - minDb) / -minDb)
+    private fun py(db: Float) = g.bottom - g.height() * ((db - minDb) / -minDb)
+    private fun dbOfX(x: Float) = minDb + (-minDb) * ((x - g.left) / g.width())
+
+    override fun onDraw(c: Canvas) {
+        layoutG()
+        p.style = Paint.Style.FILL
+        p.color = 0xFF111418.toInt()
+        c.drawRoundRect(g, 8 * d, 8 * d, p)
+        // Zona de accion
+        val tx = px(thrDb)
+        p.color = if (isGate) 0x26FF4D4D else ((accent and 0x00FFFFFF) or 0x22000000)
+        if (isGate && gateMode != 4) c.drawRect(g.left, g.top, tx, g.bottom, p) else c.drawRect(tx, g.top, g.right, g.bottom, p)
+        if (!isGate && kneeDb > 0.01f) {
+            p.color = (accent and 0x00FFFFFF) or 0x18000000
+            c.drawRect(px(thrDb - kneeDb / 2), g.top, px(thrDb + kneeDb / 2), g.bottom, p)
+        }
+        // Rejilla
+        p.strokeWidth = 1f; p.color = 0xFF232830.toInt()
+        val step = 10f
+        var v = minDb + step
+        while (v < 0f) { c.drawLine(px(v), g.top, px(v), g.bottom, p); c.drawLine(g.left, py(v), g.right, py(v), p); v += step }
+        // Linea unitaria
+        p.color = 0xFF3A404B.toInt()
+        c.drawLine(g.left, g.bottom, g.right, g.top, p)
+        // Curva
+        path.reset()
+        var i = minDb
+        var first = true
+        while (i <= 0f) {
+            val o = out(i).coerceAtLeast(minDb)
+            if (first) { path.moveTo(px(i), py(o)); first = false } else path.lineTo(px(i), py(o))
+            i += 0.5f
+        }
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 7 * d
+        p.color = ((if (on) accent else Color.GRAY) and 0x00FFFFFF) or 0x30000000
+        c.drawPath(path, p)
+        p.strokeWidth = 2.5f * d
+        p.color = if (on) Color.parseColor("#F2F6FA") else Color.parseColor("#6A707C")
+        c.drawPath(path, p)
+        // Threshold
+        p.strokeWidth = 1.5f * d; p.color = 0xCCFFFFFF.toInt()
+        c.drawLine(tx, g.top, tx, g.bottom, p)
+        if (!compact) {
+            p.style = Paint.Style.FILL; p.color = Color.WHITE
+            c.drawCircle(tx, g.top + 9 * d, 7 * d, p)
+            t.textSize = 11 * d; t.color = Color.WHITE; t.textAlign = if (tx > g.centerX()) Paint.Align.RIGHT else Paint.Align.LEFT
+            val lbl = String.format("Thr %.1f", thrDb)
+            c.drawText(lbl, if (tx > g.centerX()) tx - 12 * d else tx + 12 * d, g.top + 13 * d, t)
+        }
+        // Estela y punto en vivo
+        p.style = Paint.Style.FILL
+        for (k in trail.indices) {
+            val lv = trail[(ti + k) % trail.size]
+            if (lv <= minDb) continue
+            p.color = Color.WHITE
+            p.alpha = (k * 140 / trail.size)
+            c.drawCircle(px(lv), py(out(lv).coerceAtLeast(minDb)), 3 * d, p)
+        }
+        p.alpha = 255
+        if (levelDb > minDb) {
+            val acting = if (isGate) (if (gateMode == 4) levelDb >= thrDb else levelDb < thrDb) else levelDb > thrDb - kneeDb / 2
+            val col = if (!on) Color.GRAY else if (acting) (if (isGate) Color.parseColor("#FF4D4D") else Color.parseColor("#FF9A2E")) else Color.parseColor("#3DDC84")
+            val cx = px(levelDb); val cy = py(out(levelDb).coerceAtLeast(minDb))
+            p.color = (col and 0x00FFFFFF) or 0x55000000
+            c.drawCircle(cx, cy, 11 * d, p)
+            p.color = col
+            c.drawCircle(cx, cy, 6 * d, p)
+        }
+        // Medidor de reduccion
+        if (!compact) {
+            val mx = g.right + 8 * d
+            r.set(mx, g.top, mx + 14 * d, g.bottom)
+            p.color = 0xFF0B0D10.toInt()
+            c.drawRoundRect(r, 4 * d, 4 * d, p)
+            val gr = (if (grReal) grDb else estimatedGr()).coerceIn(0f, 30f)
+            if (gr > 0.05f) {
+                p.color = Color.parseColor("#FF9A2E")
+                c.drawRect(mx, g.top, mx + 14 * d, g.top + g.height() * (gr / 30f), p)
+            }
+            t.textAlign = Paint.Align.CENTER; t.textSize = 9 * d; t.color = Color.parseColor("#B8C0CE")
+            c.drawText("GR", mx + 7 * d, g.bottom - 14 * d, t)
+            c.drawText(if (gr < 0.05f) "0" else String.format("-%.0f", gr), mx + 7 * d, g.bottom - 3 * d, t)
+            if (!grReal) c.drawText("est", mx + 7 * d, g.bottom - 25 * d, t)
+        }
+    }
+
+    private var draggingThr = false
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (compact || onThreshold == null) return false
+        layoutG()
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                draggingThr = abs(e.x - px(thrDb)) < 32 * d && e.y in g.top..g.bottom
+                if (draggingThr) parent?.requestDisallowInterceptTouchEvent(true)
+                return draggingThr
+            }
+            MotionEvent.ACTION_MOVE -> if (draggingThr) {
+                thrDb = dbOfX(e.x).coerceIn(minDb, 0f)
+                onThreshold?.invoke(thrDb)
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                draggingThr = false
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+        }
+        return true
+    }
+}
+
+/** Historial en movimiento (estilo FabFilter): entrada, salida y reduccion. */
+class HistoryView(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+    private val n = 220
+    private val inp = FloatArray(n) { -90f }
+    private val gr = FloatArray(n)
+    private var idx = 0
+    var thrDb = -20f
+    var accent = Color.parseColor("#3DDC84")
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val t = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+
+    fun push(inDb: Float, grDb: Float) {
+        inp[idx] = inDb; gr[idx] = grDb.coerceIn(0f, 40f)
+        idx = (idx + 1) % n
+        invalidate()
+    }
+
+    private fun y(db: Float) = height * (1f - ((db + 60f) / 60f).coerceIn(0f, 1f))
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat(); val h = height.toFloat()
+        p.style = Paint.Style.FILL; p.color = 0xFF0F1216.toInt()
+        c.drawRoundRect(0f, 0f, w, h, 8 * d, 8 * d, p)
+        val dx = w / (n - 1)
+        // Entrada
+        path.reset(); path.moveTo(0f, h)
+        for (k in 0 until n) path.lineTo(k * dx, y(inp[(idx + k) % n]))
+        path.lineTo(w, h); path.close()
+        p.color = 0x553A6EA5
+        c.drawPath(path, p)
+        // Salida
+        path.reset()
+        for (k in 0 until n) {
+            val j = (idx + k) % n
+            val yy = y(inp[j] - gr[j])
+            if (k == 0) path.moveTo(0f, yy) else path.lineTo(k * dx, yy)
+        }
+        p.style = Paint.Style.STROKE; p.strokeWidth = 1.8f * d; p.color = accent
+        c.drawPath(path, p)
+        // Reduccion (desde arriba)
+        p.style = Paint.Style.FILL; p.color = 0xCCFF9A2E.toInt()
+        for (k in 0 until n) {
+            val v = gr[(idx + k) % n]
+            if (v > 0.1f) c.drawRect(k * dx, 0f, k * dx + dx + 0.5f, h * 0.45f * (v / 24f).coerceAtMost(1f), p)
+        }
+        // Threshold
+        p.color = 0x88FFFFFF.toInt()
+        val ty = y(thrDb)
+        var x = 0f
+        while (x < w) { c.drawRect(x, ty - 0.5f * d, x + 6 * d, ty + 0.5f * d, p); x += 12 * d }
+        t.textSize = 9 * d; t.color = 0xFF8E96A8.toInt()
+        c.drawText("entrada · salida · reducción (10 s)", 6 * d, h - 5 * d, t)
     }
 }

@@ -177,8 +177,14 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- Helpers de UI
 
-    private fun roundBg(color: Int, radiusDp: Int = 8): GradientDrawable =
+    private fun roundBg(color: Int, radiusDp: Int = 10): GradientDrawable =
         GradientDrawable().apply { setColor(color); cornerRadius = radiusDp * dp }
+
+    private fun boxBg(): GradientDrawable =
+        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF1C2029.toInt(), 0xFF13161C.toInt())).apply {
+            cornerRadius = 12 * dp
+            setStroke(px(1), 0xFF272C36.toInt())
+        }
 
     fun chip(text: String, bg: Int = cBtn, fg: Int = Color.WHITE, onClick: (() -> Unit)? = null): TextView {
         val tv = TextView(this)
@@ -679,6 +685,7 @@ class MainActivity : Activity() {
                 engine.onRta(Mix.rta, System.currentTimeMillis())
                 updatePanelRta()
             }
+            "/meters/5" -> {}
             else -> if (changed) scheduleRefresh()
         }
     }
@@ -1445,6 +1452,8 @@ class MainActivity : Activity() {
     private fun setOvTab(t: Int) {
         val s = ovStrip ?: return
         ovTab = t
+        client.wantGr = t == 0 || t == 3 || t == 5
+        if (client.wantGr) client.refreshNow()
         if (t == 4 && rtaFollow) { if (!manualOn(s)) engine.startManual(s) }
         else if (t != 4 && manualOn(s)) engine.stopManual()
         buildOverview(s)
@@ -1452,6 +1461,7 @@ class MainActivity : Activity() {
 
     private fun closeOverview() {
         overview.visibility = View.GONE
+        client.wantGr = false
         val s = ovStrip
         if (s != null && manualOn(s)) engine.stopManual()
         ovStrip = null
@@ -1505,7 +1515,7 @@ class MainActivity : Activity() {
     private fun box(parent: LinearLayout, title: String?, weight: Float, onTitle: (() -> Unit)? = null): LinearLayout {
         val c = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#15181F"))
+            background = boxBg()
             setPadding(px(6), px(4), px(6), px(6))
         }
         val lp = if (parent.orientation == LinearLayout.HORIZONTAL)
@@ -1626,6 +1636,46 @@ class MainActivity : Activity() {
         ovFast.add { c.text = if (get() == 0) a else b }
     }
 
+    private fun grReal(s: Strip) = System.currentTimeMillis() - s.grTime < 1500
+
+    private fun bindDyn(s: Strip, dv: DynView, hist: HistoryView?, gate: Boolean) {
+        val b = s.base
+        ovFast.add {
+            if (gate) {
+                dv.on = s.gateOn; dv.thrDb = Conv.gateThr(s.gateThr); dv.rangeDb = Conv.gateRange(s.gateRange)
+                dv.gateMode = ci("$b/gate/mode", 3)
+            } else {
+                dv.on = s.dynOn; dv.thrDb = Conv.dynThr(s.dynThr)
+                dv.ratio = Conv.RATIO_VALUES[s.dynRatio.coerceIn(0, 11)]
+                dv.kneeDb = 4f * 5f * cf("$b/dyn/knee")
+            }
+            hist?.thrDb = dv.thrDb
+            dv.invalidate()
+        }
+        ovMeters.add {
+            dv.pushLevel(s.meter)
+            val real = grReal(s)
+            dv.grReal = real
+            dv.grDb = if (gate) s.gateGr else s.dynGr
+            if (hist != null) {
+                val active = if (gate) s.gateOn else s.dynOn
+                val gr = if (!active) 0f else if (real) dv.grDb else dv.estimatedGr()
+                hist.push(s.meter, gr)
+            }
+        }
+    }
+
+    private fun showTypeMenu(s: Strip, i: Int) {
+        val typeNames = arrayOf("Low Cut", "Low Shelf", "PEQ (campana)", "VEQ (vintage)", "High Shelf", "High Cut")
+        dlg().setTitle("Tipo de la banda ${i + 1}")
+            .setItems(typeNames) { _, which ->
+                s.bands[i].type = which
+                sendI("${s.base}/eq/${i + 1}/type", which)
+                refreshOverview()
+            }
+            .show()
+    }
+
     private fun msText(ms: Float): String = when {
         ms < 10f -> String.format("%.2f ms", ms)
         ms < 100f -> String.format("%.1f ms", ms)
@@ -1716,7 +1766,7 @@ class MainActivity : Activity() {
         // Fader fijo del canal
         val fc = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#15181F"))
+            background = boxBg()
             setPadding(px(4), px(4), px(4), px(6))
         }
         body.addView(fc, LinearLayout.LayoutParams(px(if (isTablet) 130 else 108), ViewGroup.LayoutParams.MATCH_PARENT).apply { setMargins(px(3), px(4), 0, 0) })
@@ -1761,10 +1811,9 @@ class MainActivity : Activity() {
 
             val gc = box(content, "GATE", 1.1f) { setOvTab(3) }
             addToggle(gc, "Gate", { s.gateOn }, { v -> s.gateOn = v; sendI("${s.base}/gate/on", if (v) 1 else 0) })
-            val gg = DynGraph(this).apply { isGate = true; accent = cGreen }
+            val gg = DynView(this).apply { isGate = true; compact = true; accent = cGreen }
             gc.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            ovFast.add { gg.on = s.gateOn; gg.thrDb = Conv.gateThr(s.gateThr); gg.rangeDb = Conv.gateRange(s.gateRange); gg.invalidate() }
-            ovMeters.add { gg.levelDb = s.meter; gg.invalidate() }
+            bindDyn(s, gg, null, true)
         }
 
         val ec = box(content, "EQ", 1.1f) { setOvTab(4) }
@@ -1785,13 +1834,9 @@ class MainActivity : Activity() {
         if (isCh) {
             val cc = box(content, "COMP", 1.1f) { setOvTab(5) }
             addToggle(cc, "Comp", { s.dynOn }, { v -> s.dynOn = v; sendI("${s.base}/dyn/on", if (v) 1 else 0) })
-            val cg = DynGraph(this).apply { isGate = false; accent = cGreen }
+            val cg = DynView(this).apply { isGate = false; compact = true; accent = cGreen }
             cc.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            ovFast.add {
-                cg.on = s.dynOn; cg.thrDb = Conv.dynThr(s.dynThr)
-                cg.ratio = Conv.RATIO_VALUES[s.dynRatio.coerceIn(0, 11)]; cg.invalidate()
-            }
-            ovMeters.add { cg.levelDb = s.meter; cg.invalidate() }
+            bindDyn(s, cg, null, false)
         }
 
         val sc = box(content, "ENVÍOS", 1.5f) { setOvTab(6) }
@@ -1872,15 +1917,19 @@ class MainActivity : Activity() {
 
     private fun pageGate(s: Strip, content: LinearLayout) {
         val b = s.base
-        val g = box(content, "Gate", 1.1f)
+        val g = box(content, "Gate", 1.3f)
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         g.addView(top)
         addCycle(top, "GATE OFF", "GATE ON", { if (s.gateOn) 1 else 0 }, { i -> s.gateOn = i == 1; sendI("$b/gate/on", i) })
         addCycle(top, "KEY OFF", "KEY ON", { ci("$b/gate/filter/on") }, { i -> sendI("$b/gate/filter/on", i) })
-        val gg = DynGraph(this).apply { isGate = true; accent = cGreen }
+        val gg = DynView(this).apply {
+            isGate = true; accent = cGreen
+            onThreshold = { db -> s.gateThr = Conv.gateThrF(db); sendF("$b/gate/thr", s.gateThr) }
+        }
         g.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        ovFast.add { gg.on = s.gateOn; gg.thrDb = Conv.gateThr(s.gateThr); gg.rangeDb = Conv.gateRange(s.gateRange); gg.invalidate() }
-        ovMeters.add { gg.levelDb = s.meter; gg.invalidate() }
+        val gh = HistoryView(this).apply { accent = cGreen }
+        g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
+        bindDyn(s, gg, gh, true)
 
         val k = box(content, null, 1.3f)
         val r1 = krow(k)
@@ -1909,7 +1958,7 @@ class MainActivity : Activity() {
         // Columna izquierda
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#15181F"))
+            background = boxBg()
             setPadding(px(6), px(6), px(6), px(6))
         }
         content.addView(left, LinearLayout.LayoutParams(px(if (isTablet) 140 else 116), ViewGroup.LayoutParams.MATCH_PARENT)
@@ -1923,6 +1972,16 @@ class MainActivity : Activity() {
         }
         left.addView(fullW(follow))
         ovFast.add { toggleChip(follow, manualOn(s), "RTA ✓", "RTA") }
+        val ranges = floatArrayOf(16f, 12.5f, 6.5f)
+        val rangeNames = arrayOf("±15 dB", "±12 dB", "±6 dB")
+        val rangeChip = chip("±15 dB") {
+            val n = (prefs.getInt("eqRange", 0) + 1) % 3
+            prefs.edit().putInt("eqRange", n).apply()
+            refreshOverview()
+        }
+        left.addView(fullW(rangeChip))
+        ovFast.add { rangeChip.text = rangeNames[prefs.getInt("eqRange", 0).coerceIn(0, 2)] }
+        left.addView(label("Arrastra = frec/ganancia · Pellizca = Q · Mantén = tipo · Doble toque = mover banda · ▼ arriba = tomar pico", 10.5f))
         val ringScroll = ScrollView(this)
         val rings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ringScroll.addView(rings)
@@ -1953,6 +2012,19 @@ class MainActivity : Activity() {
             sendF("$b/eq/${i + 1}/g", bd.g)
             refreshOverview()
         }
+        eq.onQChanged = { i -> sendF("$b/eq/${i + 1}/q", s.bands[i].q); refreshOverview() }
+        eq.onLongPressBand = { i -> ovBand = i; showTypeMenu(s, i) }
+        eq.onGrab = { hz ->
+            val n = ovBand
+            val bd = s.bands[n]
+            if (bd.type == 0 || bd.type == 5) bd.type = 2
+            bd.f = Conv.eqFreqF(hz); bd.g = Conv.eqGainF(-4f); bd.q = Conv.eqQF(4f)
+            sendI("$b/eq/${n + 1}/type", bd.type); sendF("$b/eq/${n + 1}/f", bd.f)
+            sendF("$b/eq/${n + 1}/q", bd.q); sendF("$b/eq/${n + 1}/g", bd.g)
+            toast("Banda ${n + 1} → ${Conv.freqText(hz)} (−4 dB)")
+            refreshOverview()
+        }
+        ovFast.add { eq.gainRange = ranges[prefs.getInt("eqRange", 0).coerceIn(0, 2)] }
         if (isCh) {
             eq.onLowCut = { hz -> s.hpf = Conv.hpfF(hz); sendF("$b/preamp/hpf", s.hpf) }
             ovFast.add { eq.lowCutHz = Conv.hpfHz(s.hpf); eq.lowCutOn = s.hpOn }
@@ -1966,15 +2038,7 @@ class MainActivity : Activity() {
         bar.addView(chip("◀") { ovBand = (ovBand + 3) % 4; refreshOverview() })
         fun band() = s.bands[ovBand]
         val typeNames = arrayOf("Low Cut", "Low Shelf", "PEQ", "VEQ", "High Shelf", "High Cut")
-        val typeChip = chip("PEQ") {
-            dlg().setTitle("Tipo de la banda ${ovBand + 1}")
-                .setItems(typeNames) { _, which ->
-                    band().type = which
-                    sendI("$b/eq/${ovBand + 1}/type", which)
-                    refreshOverview()
-                }
-                .show()
-        }
+        val typeChip = chip("PEQ") { showTypeMenu(s, ovBand) }
         bar.addView(typeChip)
         ovFast.add { typeChip.text = "B${ovBand + 1} · ${typeNames.getOrElse(band().type) { "?" }} ▾" }
         val knobs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1992,18 +2056,19 @@ class MainActivity : Activity() {
 
     private fun pageComp(s: Strip, content: LinearLayout) {
         val b = s.base
-        val c = box(content, "Compresor", 1.05f)
+        val c = box(content, "Compresor", 1.3f)
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         c.addView(top)
         addCycle(top, "COMP OFF", "COMP ON", { if (s.dynOn) 1 else 0 }, { i -> s.dynOn = i == 1; sendI("$b/dyn/on", i) })
         addCycle(top, "KEY OFF", "KEY ON", { ci("$b/dyn/filter/on") }, { i -> sendI("$b/dyn/filter/on", i) })
-        val cg = DynGraph(this).apply { isGate = false; accent = cGreen }
-        c.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        ovFast.add {
-            cg.on = s.dynOn; cg.thrDb = Conv.dynThr(s.dynThr)
-            cg.ratio = Conv.RATIO_VALUES[s.dynRatio.coerceIn(0, 11)]; cg.invalidate()
+        val cg = DynView(this).apply {
+            isGate = false; accent = cGreen
+            onThreshold = { db -> s.dynThr = Conv.dynThrF(db); sendF("$b/dyn/thr", s.dynThr) }
         }
-        ovMeters.add { cg.levelDb = s.meter; cg.invalidate() }
+        c.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val ch = HistoryView(this).apply { accent = cGreen }
+        c.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
+        bindDyn(s, cg, ch, false)
 
         val k = box(content, null, 1.35f)
         val r1 = krow(k)

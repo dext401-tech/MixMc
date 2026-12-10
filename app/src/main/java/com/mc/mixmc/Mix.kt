@@ -38,6 +38,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
     var meter = -90f
     var peakHold = -90f
     var peakTime = 0L
+    var gateGr = 0f
+    var dynGr = 0f
+    var grTime = 0L
     var clipUntil = 0L
     var warnUntil = 0L
     var fbHz = 0f
@@ -230,6 +233,21 @@ object Mix {
             for (k in 0..5) busMeter[k] = db(v[26 + k])
             for (k in 0..3) fxMeter[k] = db(v[32 + k])
             lrMeter = db2(v[36], v[37])
+            return true
+        }
+        if (a == "/meters/5") {
+            // Reduccion de ganancia por canal (gate y compresor). Se usa solo si los valores son razonables.
+            val blob = m.args.firstOrNull() as? ByteArray ?: return false
+            val v = shorts(blob)
+            if (v.size < 32) return false
+            val now = System.currentTimeMillis()
+            for (i in 0..15) {
+                val gg = kotlin.math.abs(v[i].toInt() / 256f)
+                val dg = kotlin.math.abs(v[16 + i].toInt() / 256f)
+                if (gg <= 80f && dg <= 60f) {
+                    strips[i].gateGr = gg; strips[i].dynGr = dg; strips[i].grTime = now
+                }
+            }
             return true
         }
         if (a == "/meters/4") {
