@@ -69,14 +69,14 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
         get() = when (kind) {
             Kind.CH -> "CH $num"
             Kind.AUX -> "AUX"
-            Kind.FXR -> "FX$num RTN"
+            Kind.FXR -> "FX RET $num"
         }
 
     val display: String
         get() = if (name.isNotBlank()) name else when (kind) {
             Kind.CH -> "CH $num"
             Kind.AUX -> "Aux"
-            Kind.FXR -> "FX $num"
+            Kind.FXR -> "FX RET $num"
         }
 
     val soloIdx: Int
@@ -149,7 +149,12 @@ object Mix {
     )
 
     fun stripColor(s: Strip): Int =
-        if (s.appColor in PALETTE.indices) PALETTE[s.appColor] else XR_COLORS[(s.color % 16) % 8]
+        if (s.appColor in PALETTE.indices) PALETTE[s.appColor]
+        else if (s.kind == Kind.FXR) 0xFFF07828.toInt()
+        else XR_COLORS[(s.color % 16) % 8]
+
+    /** Icono por defecto: los retornos de efecto traen su FX RET. */
+    fun defaultIcon(s: Strip) = if (s.kind == Kind.FXR) "fxret${s.num}" else ""
 
     var lrFader = 0f
     var lrOn = true

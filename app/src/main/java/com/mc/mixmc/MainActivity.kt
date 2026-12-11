@@ -58,6 +58,17 @@ class MainActivity : Activity() {
     private val cOrange = Color.parseColor("#FF8C00")
     private val cRed = Color.parseColor("#FF3B3B")
     private val cGreen = Color.parseColor("#3DDC84")
+    // Tema de la vista de canal: acento y tinte tenue con el color del canal
+    private var ovAcc = cGreen
+    private var ovMix = 0f
+    private fun tint(base: Int, c: Int, a: Float): Int = Color.rgb(
+        (Color.red(base) * (1 - a) + Color.red(c) * a).toInt(),
+        (Color.green(base) * (1 - a) + Color.green(c) * a).toInt(),
+        (Color.blue(base) * (1 - a) + Color.blue(c) * a).toInt())
+    private fun onAcc(): Int {
+        val l = 0.299 * Color.red(ovAcc) + 0.587 * Color.green(ovAcc) + 0.114 * Color.blue(ovAcc)
+        return if (l > 140) Color.BLACK else Color.WHITE
+    }
 
     private lateinit var statusView: TextView
     private val mixButtons = ArrayList<TextView>()
@@ -107,7 +118,7 @@ class MainActivity : Activity() {
         Mix.muteLock = prefs.getBoolean("muteLock", false)
         Mix.fineMode = prefs.getBoolean("fineMode", false)
         for (st in Mix.strips) {
-            st.icon = prefs.getString("icon_${st.id}", "") ?: ""
+            st.icon = prefs.getString("icon_${st.id}", null) ?: Mix.defaultIcon(st)
             st.appColor = prefs.getInt("col_${st.id}", -1)
         }
         engine.overDb = prefs.getFloat("overDb", 6f)
@@ -197,9 +208,10 @@ class MainActivity : Activity() {
         GradientDrawable().apply { setColor(color); cornerRadius = radiusDp * dp }
 
     private fun boxBg(): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xFF1C2029.toInt(), 0xFF13161C.toInt())).apply {
+        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(
+            tint(0xFF1C2029.toInt(), ovAcc, ovMix), tint(0xFF13161C.toInt(), ovAcc, ovMix * 0.8f))).apply {
             cornerRadius = 12 * dp
-            setStroke(px(1), 0xFF272C36.toInt())
+            setStroke(px(1), tint(0xFF272C36.toInt(), ovAcc, ovMix * 1.6f))
         }
 
     fun chip(text: String, bg: Int = cBtn, fg: Int = Color.WHITE, onClick: (() -> Unit)? = null): TextView {
@@ -734,7 +746,7 @@ class MainActivity : Activity() {
                     1 -> pickIcon(s)
                     2 -> renameStrip(s)
                     3 -> {
-                        s.icon = ""; s.appColor = -1
+                        s.icon = Mix.defaultIcon(s); s.appColor = -1
                         prefs.edit().remove("icon_${s.id}").remove("col_${s.id}").apply()
                         mixer.invalidate()
                     }
@@ -805,7 +817,7 @@ class MainActivity : Activity() {
         }
         dialog = dlg().setTitle("Instrumento de ${s.display}").setView(sv)
             .setNeutralButton("Sin dibujo") { _, _ ->
-                s.icon = ""; prefs.edit().remove("icon_${s.id}").apply(); mixer.invalidate()
+                s.icon = Mix.defaultIcon(s); prefs.edit().remove("icon_${s.id}").apply(); mixer.invalidate()
             }
             .setNegativeButton("Cancelar", null)
             .show()
@@ -1869,6 +1881,7 @@ class MainActivity : Activity() {
 
     private fun closeOverview() {
         overview.visibility = View.GONE
+        ovMix = 0f; ovAcc = cGreen
         client.wantGr = false
         val s = ovStrip
         if (s != null && manualOn(s)) engine.stopManual()
@@ -1934,7 +1947,7 @@ class MainActivity : Activity() {
         if (title != null) {
             val t = TextView(this).apply {
                 text = if (onTitle != null) "$title  ›" else title
-                textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(cGreen)
+                textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(ovAcc)
                 gravity = Gravity.CENTER
                 setPadding(0, px(2), 0, px(2))
             }
@@ -1956,7 +1969,7 @@ class MainActivity : Activity() {
     ): KnobView {
         val k = KnobView(this)
         k.label = name; k.format = fmt; k.steps = steps; k.maxStep = maxStep
-        k.accent = cGreen
+        k.accent = ovAcc
         k.onChange = { v -> set(v) }
         k.onDoubleTap = { showValueBar(name, get, set, fmt, steps, maxStep) }
         row.addView(k, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
@@ -1981,7 +1994,7 @@ class MainActivity : Activity() {
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(Color.parseColor("#1C2029"), 14)
+            background = roundBg(tint(0xFF1C2029.toInt(), ovAcc, ovMix), 14)
             setPadding(px(14), px(10), px(14), px(12))
             elevation = 20 * dp
             isClickable = true
@@ -1989,11 +2002,11 @@ class MainActivity : Activity() {
         val title = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) }
         val head = row()
         head.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(chip("✓ Listo", cGreen, Color.BLACK) { closeValueBar() })
+        head.addView(chip("✓ Listo", ovAcc, onAcc()) { closeValueBar() })
         card.addView(head)
         val st = if (steps > 0) 1f / steps else if (maxStep <= 0.02f) maxStep else 0.01f
         val sl = HSlider(this)
-        sl.accent = cGreen
+        sl.accent = ovAcc
         sl.steps = steps
         sl.value = get()
         fun applyV(v: Float) {
@@ -2032,7 +2045,7 @@ class MainActivity : Activity() {
         parent.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         ovFast.add {
             val sel = get()
-            for ((i, c) in chips.withIndex()) setChip(c, if (i == sel) cGreen else cBtn, if (i == sel) Color.BLACK else Color.WHITE)
+            for ((i, c) in chips.withIndex()) setChip(c, if (i == sel) ovAcc else cBtn, if (i == sel) Color.BLACK else Color.WHITE)
         }
     }
 
@@ -2098,6 +2111,8 @@ class MainActivity : Activity() {
 
     private fun buildOverview(s: Strip) {
         overview.removeAllViews(); ovFast.clear(); ovMeters.clear(); ovEq = null; valueBar = null
+        ovAcc = Mix.stripColor(s); ovMix = 0.11f
+        overview.setBackgroundColor(tint(0xFF0F1115.toInt(), ovAcc, 0.09f))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(px(6), px(4), px(6), px(6))
@@ -2149,8 +2164,8 @@ class MainActivity : Activity() {
                     else -> false
                 }
                 when {
-                    t == ovTab -> setChip(c, cGreen, Color.BLACK)
-                    on -> setChip(c, Color.parseColor("#1F4D2E"), Color.WHITE)
+                    t == ovTab -> setChip(c, ovAcc, onAcc())
+                    on -> setChip(c, tint(0xFF101216.toInt(), ovAcc, 0.38f), Color.WHITE)
                     else -> setChip(c, cBtn, Color.WHITE)
                 }
             }
@@ -2186,13 +2201,13 @@ class MainActivity : Activity() {
         }
         body.addView(fc, LinearLayout.LayoutParams(px(if (isTablet) 130 else 108), ViewGroup.LayoutParams.MATCH_PARENT).apply { setMargins(px(3), px(4), 0, 0) })
         fc.addView(TextView(this).apply {
-            text = "LR"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(cGreen); gravity = Gravity.CENTER
+            text = "LR"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(ovAcc); gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val mute = chip("MUTE") { toggleMute(s); refreshOverview() }
         val solo = chip("SOLO") { toggleSolo(s); refreshOverview() }
         fc.addView(fullW(mute)); fc.addView(fullW(solo))
         val fader = VFader(this)
-        fader.accent = cGreen
+        fader.accent = ovAcc
         fader.onChange = { v -> s.fader = v; sendF("${s.base}/mix/fader", v); mixer.invalidate() }
         fc.addView(fader, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val fv = label("", 13f, Color.WHITE).apply { gravity = Gravity.CENTER }
@@ -2224,7 +2239,7 @@ class MainActivity : Activity() {
 
             val gc = box(content, "GATE", 1.1f) { setOvTab(3) }
             addToggle(gc, "Gate", { s.gateOn }, { v -> s.gateOn = v; sendI("${s.base}/gate/on", if (v) 1 else 0) })
-            val gg = DynView(this).apply { isGate = true; compact = true; accent = cGreen }
+            val gg = DynView(this).apply { isGate = true; compact = true; accent = ovAcc }
             gg.setOnClickListener { setOvTab(3) }
             gc.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             bindDyn(s, gg, null, true)
@@ -2249,7 +2264,7 @@ class MainActivity : Activity() {
         if (isCh) {
             val cc = box(content, "COMP", 1.1f) { setOvTab(5) }
             addToggle(cc, "Comp", { s.dynOn }, { v -> s.dynOn = v; sendI("${s.base}/dyn/on", if (v) 1 else 0) })
-            val cg = DynView(this).apply { isGate = false; compact = true; accent = cGreen }
+            val cg = DynView(this).apply { isGate = false; compact = true; accent = ovAcc }
             cg.setOnClickListener { setOvTab(5) }
             cc.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             bindDyn(s, cg, null, false)
@@ -2311,7 +2326,7 @@ class MainActivity : Activity() {
                 rr.addView(c)
                 ovFast.add {
                     val on = (ci(addr) shr i) and 1 == 1
-                    setChip(c, if (on) cGreen else cBtn, if (on) Color.BLACK else Color.WHITE)
+                    setChip(c, if (on) ovAcc else cBtn, if (on) Color.BLACK else Color.WHITE)
                 }
             }
             grp.addView(rr)
@@ -2339,11 +2354,11 @@ class MainActivity : Activity() {
         addCycle(top, "GATE OFF", "GATE ON", { if (s.gateOn) 1 else 0 }, { i -> s.gateOn = i == 1; sendI("$b/gate/on", i) })
         addCycle(top, "KEY OFF", "KEY ON", { ci("$b/gate/filter/on") }, { i -> sendI("$b/gate/filter/on", i) })
         val gg = DynView(this).apply {
-            isGate = true; accent = cGreen
+            isGate = true; accent = ovAcc
             onThreshold = { db -> s.gateThr = Conv.gateThrF(db); sendF("$b/gate/thr", s.gateThr) }
         }
         g.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        val gh = HistoryView(this).apply { accent = cGreen }
+        val gh = HistoryView(this).apply { accent = ovAcc }
         g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
         bindDyn(s, gg, gh, true)
 
@@ -2545,11 +2560,11 @@ class MainActivity : Activity() {
         addCycle(top, "COMP OFF", "COMP ON", { if (s.dynOn) 1 else 0 }, { i -> s.dynOn = i == 1; sendI("$b/dyn/on", i) })
         addCycle(top, "KEY OFF", "KEY ON", { ci("$b/dyn/filter/on") }, { i -> sendI("$b/dyn/filter/on", i) })
         val cg = DynView(this).apply {
-            isGate = false; accent = cGreen
+            isGate = false; accent = ovAcc
             onThreshold = { db -> s.dynThr = Conv.dynThrF(db); sendF("$b/dyn/thr", s.dynThr) }
         }
         c.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        val ch = HistoryView(this).apply { accent = cGreen }
+        val ch = HistoryView(this).apply { accent = ovAcc }
         c.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
         bindDyn(s, cg, ch, false)
 

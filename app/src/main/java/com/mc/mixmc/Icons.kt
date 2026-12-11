@@ -26,6 +26,7 @@ object Icons {
         "Percusión" to listOf(Item("congas", "Congas"), Item("timbales", "Timbales"), Item("guiro", "Güiro"), Item("percusion", "Maracas")),
         "Cuerdas y teclados" to listOf(Item("electrica", "Guitarra eléctrica"), Item("bajo", "Bajo eléctrico"), Item("flauta", "Flauta"),
             Item("piano", "Piano"), Item("teclado", "Teclado")),
+        "Retornos FX" to listOf(Item("fxret1", "FX RET 1"), Item("fxret2", "FX RET 2"), Item("fxret3", "FX RET 3"), Item("fxret4", "FX RET 4")),
         "Otros" to listOf(Item("fx", "Efectos"), Item("ambiente", "Ambiente"))
     )
 
@@ -36,7 +37,7 @@ object Icons {
     /** Carga los dibujos a color (res/drawable-nodpi/inst_*.png). */
     fun init(ctx: Context) {
         if (bitmaps.isNotEmpty()) return
-        for ((_, items) in groups + listOf("" to listOf(Item("tom", "Tom")))) for (it in items) {
+        for ((_, items) in groups + listOf("" to (listOf("tom", "m_lr") + (1..6).map { "m_mon$it" } + (1..4).map { "m_fx$it" }).map { Item(it, "") })) for (it in items) {
             val id = ctx.resources.getIdentifier("inst_${it.key}", "drawable", ctx.packageName)
             if (id != 0) {
                 try {
@@ -46,6 +47,8 @@ object Icons {
             }
         }
     }
+
+    fun has(key: String) = bitmaps.containsKey(key)
 
     fun nameOf(key: String) = groups.flatMap { it.second }.firstOrNull { it.key == key }?.name ?: ""
 

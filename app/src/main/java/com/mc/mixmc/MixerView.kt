@@ -54,8 +54,8 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
 
     fun accentFor(mode: Int) = when {
         mode == 0 -> Color.parseColor("#3DDC84")
-        mode <= 6 -> Color.parseColor("#4FA3FF")
-        else -> Color.parseColor("#B07CFF")
+        mode <= 6 -> Color.parseColor("#F5C828")
+        else -> Color.parseColor("#8A7CFF")
     }
 
     private fun bgFor(mode: Int) = when {
@@ -472,15 +472,23 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         fill.color = accent
         c.drawRect(x0 + 3 * d, 0f, x0 + w - 3 * d, 5 * d, fill)
 
-        text.color = accent; text.textSize = 10 * d
-        c.drawText("MASTER", x0 + 8 * d, 18 * d, text)
-        text.color = Color.WHITE; text.textSize = 13 * d
         val label = when {
             mode == 0 -> "LR"
             mode <= 6 -> Mix.busName[mode - 1].ifBlank { "MON $mode" }
             else -> Mix.fxName[mode - 7].ifBlank { "FX ${mode - 6}" }
         }
-        c.drawText(fit(label, w - 12 * d), x0 + 8 * d, 38 * d, text)
+        val key = when { mode == 0 -> "m_lr"; mode <= 6 -> "m_mon$mode"; else -> "m_fx${mode - 6}" }
+        if (Icons.has(key)) {
+            Icons.draw(c, key, x0 + w / 2, 21 * d, min(32 * d, w * 0.6f), accent, fill)
+            text.color = Color.WHITE; text.textSize = 10 * d; text.textAlign = Paint.Align.CENTER
+            c.drawText(fit(label, w - 12 * d), x0 + w / 2, 46 * d, text)
+            text.textAlign = Paint.Align.LEFT
+        } else {
+            text.color = accent; text.textSize = 10 * d
+            c.drawText("MASTER", x0 + 8 * d, 18 * d, text)
+            text.color = Color.WHITE; text.textSize = 13 * d
+            c.drawText(fit(label, w - 12 * d), x0 + 8 * d, 38 * d, text)
+        }
 
         val on = Mix.masterOn()
         drawButton(c, x0, headerH + gap, w, muteH, "MUTE",
