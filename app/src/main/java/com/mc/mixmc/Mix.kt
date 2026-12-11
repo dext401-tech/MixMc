@@ -419,7 +419,8 @@ object Mix {
                 if (rest[1] == "name") s.name = v.toString()
                 if (rest[1] == "color") {
                     val nv = v.toI()
-                    if (prevVal != null && prevVal.toI() != nv && s.appColor >= 0) { s.appColor = -1; colorCleared.add(s.id) }
+                    val pv = prevVal
+                    if (pv != null && pv.toI() != nv && s.appColor >= 0) { s.appColor = -1; colorCleared.add(s.id) }
                     s.color = nv
                 }
             }
