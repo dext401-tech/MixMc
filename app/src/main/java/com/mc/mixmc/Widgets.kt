@@ -241,6 +241,7 @@ class VFader(ctx: Context) : View(ctx) {
     private val d = resources.displayMetrics.density
     var value = 0f
     var meterDb = -90f
+    var peakDb = -120f
     var accent = Color.parseColor("#3DDC84")
     var onChange: ((Float) -> Unit)? = null
     var dragging = false
@@ -252,6 +253,7 @@ class VFader(ctx: Context) : View(ctx) {
     private var downY = 0f
     private var anchorY = 0f
     private var startVal = 0f
+    private var grabbed = false
     private val dbl = DoubleTap()
 
     private val top get() = 12 * d
@@ -274,18 +276,8 @@ class VFader(ctx: Context) : View(ctx) {
         val vy = bottom - value * (bottom - top)
         p.color = (accent and 0x00FFFFFF) or 0x66000000
         c.drawRect(trackX - 3 * d, vy, trackX + 3 * d, bottom, p)
-        // Medidor
-        p.color = C_TRACK
-        c.drawRect(meterX, top, meterX + 7 * d, bottom, p)
-        val frac = ((meterDb + 60f) / 60f).coerceIn(0f, 1f)
-        if (frac > 0f) {
-            p.color = when {
-                meterDb >= -6f -> Color.parseColor("#FF3B3B")
-                meterDb >= -18f -> Color.parseColor("#FFD23F")
-                else -> Color.parseColor("#3DDC84")
-            }
-            c.drawRect(meterX, bottom - frac * (bottom - top), meterX + 7 * d, bottom, p)
-        }
+        // Medidor en segmentos
+        MeterStyle.drawVertical(c, p, meterX, top, meterX + 7 * d, bottom, meterDb, peakDb, d)
         // Perilla
         val capW = min(w * 0.5f, 54 * d); val capH = 28 * d
         r.set(trackX - capW / 2, vy - capH / 2, trackX + capW / 2, vy + capH / 2)
@@ -299,9 +291,13 @@ class VFader(ctx: Context) : View(ctx) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downY = e.y; startVal = value; dragging = false
+                // Solo se mueve si agarras la perilla (con un margen)
+                val vy = bottom - value * (bottom - top)
+                grabbed = abs(e.y - vy) <= 26 * d
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> {
+                if (!grabbed) return true
                 if (!dragging && abs(e.y - downY) > 6 * d) { dragging = true; anchorY = e.y }
                 if (dragging) {
                     val nv = (startVal + (anchorY - e.y) / (bottom - top)).coerceIn(0f, 1f)
@@ -558,5 +554,74 @@ class HistoryView(ctx: Context) : View(ctx) {
         while (x < w) { c.drawRect(x, ty - 0.5f * d, x + 6 * d, ty + 0.5f * d, p); x += 12 * d }
         t.textSize = 9 * d; t.color = 0xFF8E96A8.toInt()
         c.drawText("entrada · salida · reducción (10 s)", 6 * d, h - 5 * d, t)
+    }
+}
+
+/** Colores y dibujo de medidores en segmentos (estilo LED). */
+object MeterStyle {
+    val LOW = Color.parseColor("#3C6FA8")      // < -40: casi sin señal
+    val GREEN = Color.parseColor("#27A85A")    // -40 .. -18: limpia
+    val BGREEN = Color.parseColor("#4CF58A")   // -18 .. -12: zona ideal
+    val YELLOW = Color.parseColor("#FFD23F")   // -12 .. -3: cerca del limite
+    val RED = Color.parseColor("#FF3B3B")      // -3 .. 0: peligro
+    val CLIP = Color.parseColor("#FF1F7A")     // 0: saturando (tinto fosforescente)
+
+    fun color(db: Float): Int = when {
+        db >= -0.5f -> CLIP
+        db >= -3f -> RED
+        db >= -12f -> YELLOW
+        db >= -18f -> BGREEN
+        db >= -40f -> GREEN
+        else -> LOW
+    }
+
+    private fun dim(c: Int) = (c and 0x00FFFFFF) or 0x26000000
+
+    private fun blinkOn() = (SystemClock.uptimeMillis() / 180) % 2 == 0L
+
+    /** Segmentos de 2 dB de -60 a 0. */
+    fun drawVertical(c: Canvas, p: Paint, left: Float, top: Float, right: Float, bottom: Float, db: Float, peakDb: Float, density: Float) {
+        val n = 30
+        val gap = if ((bottom - top) / n > 4 * density) 1.2f * density else 0.6f * density
+        val segH = (bottom - top) / n
+        p.style = Paint.Style.FILL
+        p.color = 0xFF05070A.toInt()
+        c.drawRect(left, top, right, bottom, p)
+        val clip = db >= -0.5f || peakDb >= -0.5f
+        for (k in 0 until n) {
+            val lo = -60f + k * 2f
+            val y1 = bottom - k * segH
+            val y0 = y1 - segH + gap
+            val col = color(lo + 1f)
+            val lit = db >= lo
+            val isPeak = peakDb >= lo && peakDb < lo + 2f
+            p.color = when {
+                k == n - 1 && clip -> if (blinkOn()) CLIP else dim(CLIP)
+                lit || isPeak -> col
+                else -> dim(col)
+            }
+            c.drawRect(left, y0, right, y1, p)
+        }
+    }
+
+    fun drawHorizontal(c: Canvas, p: Paint, left: Float, top: Float, right: Float, bottom: Float, db: Float, peakDb: Float, density: Float) {
+        val n = 30
+        val gap = 2f * density
+        val segW = (right - left) / n
+        p.style = Paint.Style.FILL
+        val clip = db >= -0.5f || peakDb >= -0.5f
+        for (k in 0 until n) {
+            val lo = -60f + k * 2f
+            val x0 = left + k * segW
+            val col = color(lo + 1f)
+            val lit = db >= lo
+            val isPeak = peakDb >= lo && peakDb < lo + 2f
+            p.color = when {
+                k == n - 1 && clip -> if (blinkOn()) CLIP else dim(CLIP)
+                lit || isPeak -> col
+                else -> dim(col)
+            }
+            c.drawRoundRect(x0 + gap / 2, top, x0 + segW - gap / 2, bottom, 2 * density, 2 * density, p)
+        }
     }
 }

@@ -103,6 +103,9 @@ class MainActivity : Activity() {
         engine.holdMs = prefs.getFloat("hold", 1000f)
         Mix.zoneLo = prefs.getFloat("zoneLo", -18f)
         Mix.zoneHi = prefs.getFloat("zoneHi", -12f)
+        Mix.peakHoldMs = prefs.getInt("peakHoldS", 7) * 1000L
+        engine.overDb = prefs.getFloat("overDb", 6f)
+        (prefs.getString("fbExclude", "") ?: "").split(",").mapNotNull { it.toIntOrNull() }.forEach { engine.excluded.add(it) }
 
         buildUi()
         client.start()
@@ -287,14 +290,29 @@ class MainActivity : Activity() {
 
         lockBtn = chip("🔓") { toggleLock() }
         top.addView(lockBtn)
+        top.addView(chip("🎬 Escenas") { showScenes() })
         top.addView(chip("🩺 Diagnóstico") { openDiag() })
         top.addView(chip("⚙") { showSettings() })
         col.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        val tabRow = row()
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabBar = row().apply { setPadding(px(4), 0, px(4), px(2)) }
         tabScroll.addView(tabBar)
-        col.addView(tabScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        tabRow.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        for (n in 1..4) {
+            val mg = chip("M$n") {
+                if (mixer.locked) return@chip
+                val nv = !Mix.muteGrp[n - 1]
+                Mix.muteGrp[n - 1] = nv
+                sendI("/config/mute/$n", if (nv) 1 else 0)
+                refreshMuteGroups()
+            }
+            muteGrpChips.add(mg)
+            tabRow.addView(mg)
+        }
+        tabRow.addView(chip("⟲ Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() })
+        col.addView(tabRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         mixer = MixerView(this, this)
         mixer.scrollLock = prefs.getBoolean("scrollLock", false)
@@ -337,6 +355,13 @@ class MainActivity : Activity() {
                 visibility = View.GONE
                 if (s != null) { revealStrip(s); openStrip(s) }
             }
+            setOnLongClickListener {
+                engine.events.firstOrNull()?.let { engine.dismiss(it) }
+                visibility = View.GONE
+                toast("Marcado como \"No es feedback\"")
+                mixer.invalidate()
+                true
+            }
         }
         root.addView(banner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = px(56) })
@@ -347,7 +372,16 @@ class MainActivity : Activity() {
         refreshMixButtons()
     }
 
+    private val muteGrpChips = ArrayList<TextView>()
+
+    private fun refreshMuteGroups() {
+        for ((i, c) in muteGrpChips.withIndex()) {
+            if (Mix.muteGrp[i]) setChip(c, Color.parseColor("#E53935"), Color.WHITE) else setChip(c, cBtn, cMuted)
+        }
+    }
+
     private fun refreshMixButtons() {
+        refreshMuteGroups()
         for ((m, b) in mixButtons.withIndex()) {
             if (m == 11) {
                 b.text = "GAIN"
@@ -889,6 +923,26 @@ class MainActivity : Activity() {
         })
         box.addView(tr)
 
+        box.addView(label("PEAK HOLD", 13f, cGreen))
+        box.addView(label("Cuánto tiempo se queda marcado el pico de cada medidor."))
+        val phOpts = intArrayOf(2, 4, 7, 10, 0)
+        val phRow = row()
+        val phChips = ArrayList<TextView>()
+        fun paintPh() {
+            val cur = (Mix.peakHoldMs / 1000).toInt()
+            for ((i, c) in phChips.withIndex()) setChip(c, if (phOpts[i] == cur) cGreen else cBtn, if (phOpts[i] == cur) Color.BLACK else Color.WHITE)
+        }
+        for (o in phOpts) {
+            val c = chip(if (o == 0) "∞" else "$o s") {
+                Mix.peakHoldMs = o * 1000L
+                prefs.edit().putInt("peakHoldS", o).apply()
+                paintPh()
+            }
+            phChips.add(c); phRow.addView(c)
+        }
+        paintPh()
+        box.addView(phRow)
+
         box.addView(label("MODO GAIN · ZONA IDEAL", 13f, cGreen))
         box.addView(label("Rango en dB donde quieres los picos de entrada al ajustar la ganancia."))
         val zr = row()
@@ -938,6 +992,99 @@ class MainActivity : Activity() {
                 engine.applyConfig()
             }
             .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // ---- Escenas (guardadas en la app)
+
+    private fun scenesDir(): File = File(filesDir, "escenas").apply { mkdirs() }
+
+    private fun sceneFiles(): List<File> =
+        (scenesDir().listFiles()?.filter { it.name.endsWith(".txt") } ?: emptyList()).sortedByDescending { it.lastModified() }
+
+    private fun writeParams(f: File): Int {
+        val sb = StringBuilder()
+        var n = 0
+        for ((a, v) in Mix.cache) {
+            if (a.contains("/phantom")) continue
+            val t = when (v) { is Int -> "i"; is Float -> "f"; else -> "s" }
+            sb.append(a).append('\t').append(t).append('\t')
+                .append(v.toString().replace("\t", " ").replace("\n", " ")).append('\n')
+            n++
+        }
+        f.writeText(sb.toString())
+        return n
+    }
+
+    private fun loadParams(f: File, withGain: Boolean) {
+        val items = ArrayList<Pair<String, Any>>()
+        for (line in f.readLines()) {
+            val p = line.split("\t")
+            if (p.size < 3 || !p[0].startsWith("/") || p[0].contains("/phantom")) continue
+            if (!withGain && p[0].startsWith("/headamp/")) continue
+            val v: Any = when (p[1]) {
+                "i" -> p[2].toIntOrNull() ?: continue
+                "f" -> p[2].toFloatOrNull() ?: continue
+                else -> p[2]
+            }
+            items.add(p[0] to v)
+        }
+        client.sendBatch(items)
+        ui.postDelayed({ client.queryBatch(Mix.syncList()) }, items.size * 5L + 500L)
+        toast("Cargando ${items.size} parámetros…")
+    }
+
+    private fun showScenes() {
+        val fmt = SimpleDateFormat("dd/MM HH:mm", Locale.getDefault())
+        val files = sceneFiles()
+        val names = (listOf("➕ Guardar la mezcla actual…") + files.map { "${it.name.removeSuffix(".txt")}   ·   ${fmt.format(Date(it.lastModified()))}" }).toTypedArray()
+        dlg().setTitle("Escenas")
+            .setItems(names) { _, which ->
+                if (which == 0) saveSceneDialog() else sceneMenu(files[which - 1])
+            }
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun saveSceneDialog() {
+        if (Mix.cache.isEmpty() || !client.connected) { toast("Conéctate a la consola para guardar la escena"); return }
+        val et = EditText(this).apply { setSingleLine(); hint = "Ej. Boda Salón Jardín" }
+        dlg().setTitle("Guardar escena").setView(et)
+            .setPositiveButton("Guardar") { _, _ ->
+                val name = et.text.toString().trim().replace(Regex("[^\\p{L}\\p{N} ._-]"), "").take(40)
+                if (name.isBlank()) { toast("Ponle nombre"); return@setPositiveButton }
+                val f = File(scenesDir(), "$name.txt")
+                val save = {
+                    try { val n = writeParams(f); toast("Escena \"$name\" guardada ($n parámetros)") }
+                    catch (e: Exception) { toast("No se pudo guardar") }
+                }
+                if (f.exists()) dlg().setTitle("Ya existe \"$name\"").setMessage("¿Reemplazarla con la mezcla actual?")
+                    .setPositiveButton("Reemplazar") { _, _ -> save() }.setNegativeButton("Cancelar", null).show()
+                else save()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun sceneMenu(f: File) {
+        val name = f.name.removeSuffix(".txt")
+        dlg().setTitle(name)
+            .setItems(arrayOf("Cargar todo", "Cargar sin ganancias", "Borrar escena")) { _, which ->
+                when (which) {
+                    0, 1 -> {
+                        if (!client.connected) { toast("No hay conexión con la consola"); return@setItems }
+                        val withGain = which == 0
+                        dlg().setTitle("¿Cargar \"$name\"?")
+                            .setMessage((if (withGain) "Se cargan faders, envíos, EQ, dinámica y ganancias." else "Se cargan faders, envíos, EQ y dinámica. Las ganancias se quedan como están.") +
+                                " El phantom nunca se toca. Hazlo con el sistema bajo.")
+                            .setPositiveButton("Cargar") { _, _ -> loadParams(f, withGain) }
+                            .setNegativeButton("Cancelar", null).show()
+                    }
+                    2 -> dlg().setTitle("¿Borrar \"$name\"?")
+                        .setPositiveButton("Borrar") { _, _ -> f.delete(); toast("Escena borrada") }
+                        .setNegativeButton("Cancelar", null).show()
+                }
+            }
             .show()
     }
 
@@ -1352,7 +1499,69 @@ class MainActivity : Activity() {
 
         val status = label("", 14f, cGreen)
         panelContent.addView(status)
-        fast.add { status.text = "Estado: ${engine.status}" }
+        fast.add {
+            val learning = engine.state == FeedbackEngine.St.LEARN || engine.state == FeedbackEngine.St.LEARNCH
+            status.text = "Estado: ${engine.status}" + if (learning) "  (${(engine.learnProgress * 100).toInt()}%)" else ""
+        }
+
+        // Aprender la mezcla
+        section("Aprender la mezcla")
+        panelContent.addView(label("Con el grupo tocando normal y la mezcla sonando bien, toca Aprender. Después solo avisa si una frecuencia sube de lo aprendido o se queda pegada."))
+        val lr = row()
+        lr.addView(chip("🎧 Aprender mezcla (30 s)") { engine.startLearn(System.currentTimeMillis()); refreshPanel(true) })
+        lr.addView(chip("🎙 Aprender por canal") { engine.startLearnChannels(System.currentTimeMillis()); refreshPanel(true) })
+        panelContent.addView(lr)
+        val lr2 = row()
+        lr2.addView(chip("Cancelar") { engine.cancelLearn(); refreshPanel(true) })
+        lr2.addView(chip("Olvidar lo aprendido") { engine.clearLearned(); refreshPanel(true) })
+        panelContent.addView(lr2)
+        val learnedInfo = label("", 13f, Color.WHITE)
+        panelContent.addView(learnedInfo)
+        fast.add {
+            val now = System.currentTimeMillis()
+            val parts = (0..6).mapNotNull { m -> engine.baseTime(m)?.let { "${Mix.mixShort(m)} hace ${(now - it) / 60000} min" } }
+            learnedInfo.text = (if (parts.isEmpty()) "Sin aprender todavía" else "Aprendido: " + parts.joinToString(", ")) +
+                (if (engine.hasChannelBase()) " · canales hace ${(now - engine.chBaseTime) / 60000} min" else "")
+        }
+        stepper("Sobre lo aprendido", { "${engine.overDb.toInt()} dB" },
+            listOf("−" to {
+                engine.overDb = (engine.overDb - 1f).coerceIn(3f, 20f); prefs.edit().putFloat("overDb", engine.overDb).apply()
+            }, "+" to {
+                engine.overDb = (engine.overDb + 1f).coerceIn(3f, 20f); prefs.edit().putFloat("overDb", engine.overDb).apply()
+            }))
+
+        // Canales a vigilar
+        section("Canales a vigilar")
+        panelContent.addView(label("Quita los instrumentos que dan falsas alarmas (bajo quinto, tuba, acordeón…). Normalmente basta con vigilar las voces."))
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        panelContent.addView(grid)
+        val watchStrips = Mix.strips.filter { it.kind != Kind.FXR }
+        var rowL: LinearLayout? = null
+        for ((k, st) in watchStrips.withIndex()) {
+            if (k % 4 == 0) { rowL = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }; grid.addView(rowL) }
+            val c = chip(st.display) {
+                if (engine.excluded.contains(st.id)) engine.excluded.remove(st.id) else engine.excluded.add(st.id)
+                prefs.edit().putString("fbExclude", engine.excluded.joinToString(",")).apply()
+                refreshPanel(false)
+            }
+            c.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(px(2), px(2), px(2), px(2)) }
+            c.textSize = 12f
+            rowL?.addView(c)
+            fast.add {
+                val on = !engine.excluded.contains(st.id)
+                c.text = (if (on) "✓ " else "✕ ") + st.display
+                setChip(c, if (on) Color.parseColor("#1F4D2E") else cBtn, if (on) Color.WHITE else cMuted)
+            }
+        }
+        val ign = row()
+        val ignInfo = label("", 13f)
+        ign.addView(ignInfo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        ign.addView(chip("Limpiar ignoradas") { engine.ignoredHz.clear(); refreshPanel(true) })
+        panelContent.addView(ign)
+        fast.add {
+            ignInfo.text = if (engine.ignoredHz.isEmpty()) "Sin frecuencias ignoradas"
+            else "Ignoradas: " + engine.ignoredHz.joinToString(", ") { Conv.freqText(it) }
+        }
 
         val eq = EqView(this)
         panelContent.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(140)))
@@ -1370,7 +1579,7 @@ class MainActivity : Activity() {
         val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
         var histKey = "-"
         slow.add {
-            val key = "${engine.events.size}:${engine.events.firstOrNull()?.time}"
+            val key = "${engine.events.size}:${engine.events.firstOrNull()?.time}:${engine.events.count { it.dismissed }}"
             if (key == histKey) return@add
             histKey = key
             hist.removeAllViews()
@@ -1402,6 +1611,8 @@ class MainActivity : Activity() {
                     r.addView(chip("Cortar en canal") { cutStrip(st, ev.hz) })
                 }
                 if (ev.mix in 1..6) r.addView(chip("Cortar en ${Mix.mixShort(ev.mix)}") { cutBus(ev.mix, ev.hz) })
+                if (!ev.dismissed) r.addView(chip("No es feedback") { engine.dismiss(ev); mixer.invalidate(); refreshPanel(true) })
+                else r.addView(label("Ignorada", 12f))
                 box.addView(r)
                 hist.addView(box)
             }
@@ -1830,7 +2041,7 @@ class MainActivity : Activity() {
             setChip(mute, if (!s.on) Color.parseColor("#E53935") else cBtn, Color.WHITE)
             setChip(solo, if (s.solo) Color.parseColor("#FFD23F") else cBtn, if (s.solo) Color.BLACK else Color.WHITE)
         }
-        ovMeters.add { fader.meterDb = s.meter; fader.invalidate() }
+        ovMeters.add { fader.meterDb = s.meter; fader.peakDb = s.peakHold; fader.invalidate() }
     }
 
     // ---- Resumen
@@ -2224,7 +2435,7 @@ class MainActivity : Activity() {
                 if (!f.dragging) { f.value = s.sends[k]; f.invalidate() }
                 value.text = Conv.faderText(s.sends[k])
             }
-            ovMeters.add { f.meterDb = s.meter; f.invalidate() }
+            ovMeters.add { f.meterDb = s.meter; f.peakDb = s.peakHold; f.invalidate() }
             if (s.kind != Kind.FXR) {
                 val addr = String.format("%s/mix/%02d/tap", s.base, k + 1)
                 val tap = chip("Post") {

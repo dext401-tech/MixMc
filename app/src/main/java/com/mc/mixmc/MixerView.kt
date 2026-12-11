@@ -182,11 +182,18 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         drawMaster(c, area, masterW, accent)
 
         // Medidor grande de entrada mientras se ajusta la ganancia
+        if (!Mix.gainMode) gainPin = null
         val tg = target
-        if (Mix.gainMode && (tMode == FADER || (tMode == PENDING && region == 3)) && !onMaster && tg != null && tg.kind == Kind.CH) {
-            val idx = visible.indexOf(tg)
+        val showStrip: Strip? = when {
+            Mix.gainMode && tMode == FADER && !onMaster && tg != null && tg.kind == Kind.CH -> tg
+            Mix.gainMode -> gainPin
+            else -> null
+        }
+        overlayRect.setEmpty()
+        if (showStrip != null) {
+            val idx = visible.indexOf(showStrip)
             val cx = idx * stripW - scrollPx + stripW / 2
-            drawGainMeter(c, tg, cx > width / 2f)
+            drawGainMeter(c, showStrip, cx > width / 2f, showStrip === gainPin)
         }
 
         if (locked) {
@@ -198,13 +205,18 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         }
     }
 
-    private fun drawGainMeter(c: Canvas, s: Strip, leftSide: Boolean) {
+    private var gainPin: Strip? = null
+    private val overlayRect = RectF()
+    private val closeRect = RectF()
+
+    private fun drawGainMeter(c: Canvas, s: Strip, leftSide: Boolean, pinned: Boolean) {
         val half = width / 2f
         val x0 = if (leftSide) 12 * d else half + 12 * d
         val x1 = if (leftSide) half - 12 * d else width - 12 * d
         val y0 = height * 0.18f
         val y1 = y0 + 190 * d
         rect.set(x0, y0, x1, y1)
+        overlayRect.set(rect)
         fill.color = Color.parseColor("#F0101318")
         c.drawRoundRect(rect, 16 * d, 16 * d, fill)
         stroke.color = Color.parseColor("#FF9A2E"); stroke.strokeWidth = 2 * d
@@ -213,27 +225,27 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         text.textAlign = Paint.Align.LEFT; text.color = Color.WHITE; text.textSize = 17 * d
         c.drawText("${s.shortLabel} · ${s.display}", x0 + pad, y0 + 30 * d, text)
         text.textAlign = Paint.Align.RIGHT; text.color = Color.parseColor("#FF9A2E")
-        c.drawText(String.format("Gain %+.1f dB", Conv.gainDb(s.gain)), x1 - pad, y0 + 30 * d, text)
+        val gx = if (pinned) x1 - pad - 40 * d else x1 - pad
+        c.drawText(String.format("Gain %+.1f dB", Conv.gainDb(s.gain)), gx, y0 + 30 * d, text)
+        if (pinned) {
+            closeRect.set(x1 - 44 * d, y0 + 4 * d, x1 - 4 * d, y0 + 44 * d)
+            fill.color = Color.parseColor("#2A2F3A")
+            c.drawRoundRect(closeRect, 10 * d, 10 * d, fill)
+            text.textAlign = Paint.Align.CENTER; text.color = Color.WHITE; text.textSize = 18 * d
+            c.drawText("✕", closeRect.centerX(), closeRect.centerY() + 6 * d, text)
+            text.textSize = 17 * d
+        } else closeRect.setEmpty()
         // Barra
         val bx0 = x0 + pad; val bx1 = x1 - pad
         val by0 = y0 + 62 * d; val by1 = by0 + 42 * d
         fun xOf(db: Float) = bx0 + (bx1 - bx0) * ((db + 60f) / 60f).coerceIn(0f, 1f)
         fill.color = Color.parseColor("#06080B")
-        rect.set(bx0, by0, bx1, by1); c.drawRoundRect(rect, 8 * d, 8 * d, fill)
-        fill.color = 0x553DDC84
-        c.drawRect(xOf(Mix.zoneLo), by0, xOf(Mix.zoneHi), by1, fill)
-        val lv = s.meter
-        if (lv > -60f) {
-            fill.color = when {
-                lv >= -6f -> Color.parseColor("#FF3B3B")
-                lv >= Mix.zoneLo -> Color.parseColor("#3DDC84")
-                else -> Color.parseColor("#4F8BFF")
-            }
-            rect.set(bx0, by0 + 6 * d, xOf(lv), by1 - 6 * d); c.drawRoundRect(rect, 5 * d, 5 * d, fill)
-        }
-        fill.color = Color.WHITE
-        val pkx = xOf(s.peakHold)
-        if (s.peakHold > -60f) c.drawRect(pkx - 1.5f * d, by0, pkx + 1.5f * d, by1, fill)
+        rect.set(bx0 - 4 * d, by0 - 4 * d, bx1 + 4 * d, by1 + 4 * d); c.drawRoundRect(rect, 8 * d, 8 * d, fill)
+        // Zona ideal marcada arriba y abajo de la barra
+        fill.color = 0xCC4CF58A.toInt()
+        c.drawRect(xOf(Mix.zoneLo), by0 - 4 * d, xOf(Mix.zoneHi), by0 - 1 * d, fill)
+        c.drawRect(xOf(Mix.zoneLo), by1 + 1 * d, xOf(Mix.zoneHi), by1 + 4 * d, fill)
+        MeterStyle.drawHorizontal(c, fill, bx0, by0, bx1, by1, s.meter, s.peakHold, d)
         text.textAlign = Paint.Align.CENTER; text.textSize = 11 * d; text.color = Color.parseColor("#9AA3B5")
         for (m in intArrayOf(-60, -48, -36, -24, -18, -12, -6, 0)) {
             val x = xOf(m.toFloat())
@@ -244,17 +256,13 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         // Pico digital grande
         val pk = s.peakHold
         text.textSize = 34 * d; text.textAlign = Paint.Align.LEFT
-        text.color = when {
-            pk >= -6f -> Color.parseColor("#FF3B3B")
-            pk >= Mix.zoneLo && pk <= Mix.zoneHi -> Color.parseColor("#3DDC84")
-            pk > Mix.zoneHi -> Color.parseColor("#FFD23F")
-            else -> Color.parseColor("#4F8BFF")
-        }
+        text.color = if (pk <= -89f) Color.parseColor("#5A6070") else MeterStyle.color(pk)
         c.drawText(if (pk <= -89f) "—" else String.format("%.1f dB", pk), bx0, y1 - 18 * d, text)
         text.textSize = 13 * d; text.textAlign = Paint.Align.RIGHT; text.color = Color.parseColor("#9AA3B5")
         val hint = when {
             pk <= -89f -> "Sin señal"
-            pk >= -6f -> "¡Muy alto! Baja la ganancia"
+            pk >= -0.5f -> "¡SATURANDO! Baja la ganancia"
+            pk >= -3f -> "¡Muy alto! Baja la ganancia"
             pk > Mix.zoneHi -> "Un poco alto"
             pk >= Mix.zoneLo -> "En la zona ideal ✓"
             else -> "Bajo: sube la ganancia"
@@ -313,14 +321,8 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         c.drawRect(trackX - 2.5f * d, vy, trackX + 2.5f * d, bottom, fill)
 
         // Medidor
-        val mw = 5 * d
-        fill.color = Color.parseColor("#05070A")
-        c.drawRect(meterX, top, meterX + mw, bottom, fill)
-        val frac = ((meterDb + 60f) / 60f).coerceIn(0f, 1f)
-        if (frac > 0f) {
-            fill.color = meterColor(meterDb)
-            c.drawRect(meterX, bottom - frac * (bottom - top), meterX + mw, bottom, fill)
-        }
+        val mw = if (w >= 70 * d) 7 * d else 5 * d
+        MeterStyle.drawVertical(c, fill, meterX, top, meterX + mw, bottom, meterDb, if (peakDb > -998f) peakDb else -120f, d)
         // Escala del medidor (dB de entrada)
         if (w >= 96 * d) {
             text.textSize = 8.5f * d; text.color = Color.parseColor("#7C8598"); text.textAlign = Paint.Align.LEFT
@@ -340,12 +342,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
             rect.set(x0 + w / 2 - bw / 2, cy - 9 * d, x0 + w / 2 + bw / 2, cy + 7 * d)
             fill.color = Color.parseColor("#05070A")
             c.drawRoundRect(rect, 3 * d, 3 * d, fill)
-            text.color = when {
-                peakDb >= -6f -> Color.parseColor("#FF3B3B")
-                peakDb >= -18f -> Color.parseColor("#FFD23F")
-                peakDb <= -89f -> Color.parseColor("#5A6070")
-                else -> Color.parseColor("#3DDC84")
-            }
+            text.color = if (peakDb <= -89f) Color.parseColor("#5A6070") else MeterStyle.color(peakDb)
             c.drawText(txt, x0 + w / 2, cy + 3 * d, text)
             text.textAlign = Paint.Align.LEFT
         }
@@ -396,6 +393,11 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         c.drawText(if (!canSend) "—" else if (Mix.gainMode) String.format("%+.1f", Conv.gainDb(value)) else Conv.faderText(value), x0 + w / 2, height - 10 * d, text)
         text.textAlign = Paint.Align.LEFT
 
+        if (Mix.gainMode && s === gainPin) {
+            stroke.color = Color.parseColor("#FF9A2E"); stroke.strokeWidth = 4 * d
+            rect.set(x0 + 3 * d, 2 * d, x0 + w - 3 * d, height - 2 * d)
+            c.drawRoundRect(rect, 6 * d, 6 * d, stroke)
+        }
         // Alerta en el borde
         val ac = alertColor(s, now)
         if (ac != 0) {
@@ -458,6 +460,9 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
 
     private val NONE = 0; private val PENDING = 1; private val SCROLL = 2; private val FADER = 3
     private var tMode = NONE
+    private var grab = false
+    private var overlayTouch = false
+    private var tapY = 0f
     private var downX = 0f; private var downY = 0f; private var lastX = 0f; private var anchorY = 0f
     private var target: Strip? = null
     private var onMaster = false
@@ -495,6 +500,13 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
             MotionEvent.ACTION_DOWN -> {
                 scroller.forceFinished(true)
                 multi = false
+                overlayTouch = false
+                if (Mix.gainMode && gainPin != null && overlayRect.contains(e.x, e.y)) {
+                    overlayTouch = true
+                    if (closeRect.contains(e.x, e.y)) { gainPin = null; invalidate() }
+                    tMode = NONE
+                    return true
+                }
                 downX = e.x; downY = e.y; lastX = e.x
                 velocity?.recycle()
                 velocity = VelocityTracker.obtain().also { it.addMovement(e) }
@@ -504,13 +516,15 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
                 tMode = PENDING
                 if (Mix.gainMode) invalidate()
                 startVal = if (onMaster) Mix.masterValue() else target?.let { Mix.stripValue(it) } ?: 0f
+                val capY = faderBottom - startVal * (faderBottom - faderTop)
+                grab = region == 3 && abs(e.y - capY) <= 26 * d
             }
             MotionEvent.ACTION_MOVE -> {
                 velocity?.addMovement(e)
-                if (multi) return true
+                if (multi || overlayTouch) return true
                 val dx = e.x - downX; val dy = e.y - downY
                 if (tMode == PENDING) {
-                    if (region == 3 && abs(dy) > slop && abs(dy) > abs(dx) && (onMaster || target != null)) {
+                    if (region == 3 && grab && abs(dy) > slop && abs(dy) > abs(dx) && (onMaster || target != null)) {
                         tMode = FADER; anchorY = e.y
                     } else if (!onMaster && !scrollLock && abs(dx) > slop && abs(dx) > abs(dy)) {
                         tMode = SCROLL
@@ -532,6 +546,8 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
                 lastX = e.x
             }
             MotionEvent.ACTION_UP -> {
+                if (overlayTouch) { overlayTouch = false; tMode = NONE; return true }
+                tapY = e.y
                 if (tMode == PENDING && !multi) handleTap()
                 if (tMode == SCROLL) {
                     velocity?.let {
@@ -578,7 +594,13 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
             0 -> app.openStrip(s)
             1 -> app.toggleMute(s)
             2 -> app.toggleSolo(s)
-            3 -> if (!Mix.gainMode && faderTap(s.id * 100 + Mix.mode)) { app.setStripLevel(s, Conv.dbToFader(0f)); invalidate() }
+            3 -> when {
+                tapY < faderTop -> { s.peakHold = -90f; s.peakTime = System.currentTimeMillis(); invalidate() }
+                Mix.gainMode -> {
+                    if (s.kind == Kind.CH) { gainPin = if (gainPin === s) null else s; invalidate() }
+                }
+                faderTap(s.id * 100 + Mix.mode) -> { app.setStripLevel(s, Conv.dbToFader(0f)); invalidate() }
+            }
         }
     }
 }

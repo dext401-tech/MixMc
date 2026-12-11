@@ -94,6 +94,8 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
 
     fun sendCount() = if (kind == Kind.FXR) 6 else 10
 
+    fun resetPeak() { peakHold = -90f; peakTime = System.currentTimeMillis() }
+
     fun resetHealth() {
         clips = 0; maxPeak = -90f; activeMs = 0; hotMs = 0; gateObsMs = 0; gateClosedMs = 0
     }
@@ -124,6 +126,9 @@ object Mix {
     var gainMode = false
     var zoneLo = -18f
     var zoneHi = -12f
+    /** Peak hold: milisegundos antes de resetear (0 = infinito). */
+    var peakHoldMs = 7000L
+    val muteGrp = BooleanArray(4)
 
     var lrFader = 0f
     var lrOn = true
@@ -314,6 +319,10 @@ object Mix {
                     if (p[3] == "mix" && p[4] == "on") fxOn[n - 1] = v.toI() != 0
                     if (p[3] == "config" && p[4] == "name") fxName[n - 1] = v.toString()
                 }
+                "config" -> if (p[2] == "mute" && p.size > 3) {
+                    val n = p[3].toInt()
+                    if (n in 1..4) muteGrp[n - 1] = v.toI() != 0
+                }
                 "-stat" -> if (p[2] == "solosw" && p.size > 3) {
                     val idx = p[3].toInt()
                     strips.firstOrNull { it.soloIdx == idx }?.solo = v.toI() != 0
@@ -382,7 +391,7 @@ object Mix {
     fun updateAlerts(now: Long, dtMs: Long) {
         for (s in strips) {
             val d = s.meter
-            if (d >= s.peakHold || now - s.peakTime > 2000) { s.peakHold = d; s.peakTime = now }
+            if (d >= s.peakHold || (peakHoldMs > 0 && now - s.peakTime > peakHoldMs)) { s.peakHold = d; s.peakTime = now }
             if (d >= CLIP_DB) {
                 s.clipUntil = now + 2000
                 if (!s.wasClip) { s.clips++; s.wasClip = true }
@@ -427,6 +436,7 @@ object Mix {
             l.add(String.format("/-stat/solosw/%02d", s.soloIdx))
         }
         l.add("/lr/mix/fader"); l.add("/lr/mix/on")
+        for (n in 1..4) l.add("/config/mute/$n")
         for (n in 1..6) {
             l.add("/bus/$n/mix/fader"); l.add("/bus/$n/mix/on"); l.add("/bus/$n/config/name")
             for (band in 1..6) for (f in listOf("type", "f", "g", "q")) l.add("/bus/$n/eq/$band/$f")
