@@ -174,6 +174,11 @@ object Mix {
 
     /** Todos los parametros recibidos (para respaldo). */
     val cache = LinkedHashMap<String, Any>()
+    // Rack de efectos: tipo cargado en cada FX 1-4 y sus parametros (normalizado, o indice si es lista)
+    val fxType = IntArray(4) { -1 }
+    val fxPar = Array(4) { FloatArray(64) }
+    val fxL = FloatArray(4) { -90f }
+    val fxR = FloatArray(4) { -90f }
 
     fun mixShort(m: Int): String = when {
         m == 0 -> "LR"
@@ -267,7 +272,10 @@ object Mix {
             if (v.size < 38) return false
             for (i in 0..15) strips[i].meter = db(v[i])
             strips[16].meter = db2(v[16], v[17])
-            for (k in 0..3) strips[17 + k].meter = db2(v[18 + 2 * k], v[19 + 2 * k])
+            for (k in 0..3) {
+                strips[17 + k].meter = db2(v[18 + 2 * k], v[19 + 2 * k])
+                fxL[k] = db(v[18 + 2 * k]); fxR[k] = db(v[19 + 2 * k])
+            }
             for (k in 0..5) busMeter[k] = db(v[26 + k])
             for (k in 0..3) fxMeter[k] = db(v[32 + k])
             lrMeter = db2(v[36], v[37])
@@ -336,6 +344,15 @@ object Mix {
                             val b = p[4].toInt()
                             if (b in 1..6) setBand(busBands[n - 1][b - 1], p[5], v)
                         }
+                    }
+                }
+                "fx" -> {
+                    val n = p[2].toInt()
+                    if (n !in 1..4 || p.size < 4) return false
+                    if (p[3] == "type") fxType[n - 1] = v.toI()
+                    if (p[3] == "par" && p.size > 4) {
+                        val k = p[4].toInt() - 1
+                        if (k in 0..63) fxPar[n - 1][k] = if (v is Int) v.toFloat() else v.toF()
                     }
                 }
                 "fxsend" -> {
@@ -467,6 +484,7 @@ object Mix {
             l.add("/bus/$n/mix/fader"); l.add("/bus/$n/mix/on"); l.add("/bus/$n/config/name")
             for (band in 1..6) for (f in listOf("type", "f", "g", "q")) l.add("/bus/$n/eq/$band/$f")
         }
+        for (n in 1..4) l.add("/fx/$n/type")
         for (n in 1..4) {
             l.add("/fxsend/$n/mix/fader"); l.add("/fxsend/$n/mix/on"); l.add("/fxsend/$n/config/name")
         }

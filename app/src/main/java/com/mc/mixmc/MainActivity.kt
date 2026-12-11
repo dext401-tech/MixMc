@@ -71,6 +71,7 @@ class MainActivity : Activity() {
     }
 
     private lateinit var statusView: TextView
+    private lateinit var rackUi: FxRackUi
     private val mixButtons = ArrayList<TextView>()
     private lateinit var tabBar: LinearLayout
     private lateinit var lockBtn: TextView
@@ -163,6 +164,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (rackUi.isOpen) { rackUi.back(); return }
         if (panelKind != 0) closePanel()
         else if (valueBar != null) closeValueBar()
         else if (ovStrip != null && ovTab == 4 && prefs.getBoolean("eqFull", false)) {
@@ -300,6 +302,7 @@ class MainActivity : Activity() {
         top.addView(chip("⟲ Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() })
         lockBtn = chip("🔓") { toggleLock() }
         top.addView(lockBtn)
+        top.addView(chip("🎛") { rackUi.open() })
         top.addView(chip("🎬") { showScenes() })
         top.addView(chip("🩺") { openDiag() })
         top.addView(chip("⚙") { showSettings() })
@@ -335,6 +338,15 @@ class MainActivity : Activity() {
             isClickable = true
         }
         root.addView(overview, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val rackLayer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0D0F13"))
+            elevation = 12 * dp
+            isClickable = true
+        }
+        root.addView(rackLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        rackUi = FxRackUi(this, rackLayer, { a, v -> Mix.cache[a] = v; client.send(a, v) },
+            { l -> client.queryBatch(l) }, { ms, f -> ui.postDelayed({ f() }, ms) })
         root.addView(panel, FrameLayout.LayoutParams(pw, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
 
         banner = TextView(this).apply {
@@ -837,7 +849,8 @@ class MainActivity : Activity() {
     }
 
     fun onMasterHeaderTap() {
-        if (Mix.mode in 1..10) renameMix(Mix.mode)
+        if (Mix.mode in 7..10) rackUi.open(Mix.mode - 7)
+        else if (Mix.mode in 1..6) renameMix(Mix.mode)
     }
 
     fun saveStripW(v: Float) = prefs.edit().putFloat(if (isTablet) "stripW_t" else "stripW_p", v).apply()
@@ -909,13 +922,21 @@ class MainActivity : Activity() {
                 Mix.updateAlerts(now, dt)
                 mixer.invalidate()
                 for (f in ovMeters) f()
+                rackUi.tick()
             }
             "/meters/4" -> {
                 engine.onRta(Mix.rta, System.currentTimeMillis())
                 updatePanelRta()
             }
             "/meters/5" -> {}
-            else -> if (changed) scheduleRefresh()
+            else -> {
+                val a = m.address
+                if (a.startsWith("/fx/") && a.endsWith("/type")) {
+                    val n = a.split("/").getOrNull(2)?.toIntOrNull()
+                    if (n != null && n in 1..4) rackUi.requestParams(n - 1)
+                }
+                if (changed) scheduleRefresh()
+            }
         }
     }
 
@@ -928,6 +949,7 @@ class MainActivity : Activity() {
             mixer.invalidate()
             if (panelKind != 0) refreshPanel(false)
             refreshOverview()
+            rackUi.onChanged()
         }, 120)
     }
 
