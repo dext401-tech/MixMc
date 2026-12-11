@@ -35,7 +35,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val rect = RectF()
 
-    private val headerH get() = 50 * d
+    private val headerH get() = (50f + 30f * (Mix.iconScale - 1f)).coerceAtLeast(44f) * d
     private val muteH get() = 30 * d
     private val panH get() = 22 * d
     private val gainH get() = 18 * d
@@ -380,10 +380,14 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         c.drawRoundRect(rect, 7 * d, 7 * d, fill)
         val fg = if (lum(fill.color) > 0.6f) Color.parseColor("#14161B") else Color.WHITE
         val hasIcon = s.icon.isNotEmpty()
-        if (hasIcon) Icons.draw(c, s.icon, x0 + w / 2, 17 * d, min(30 * d, w * 0.75f), fg, fill)
+        if (hasIcon) {
+            val area = headerH - 20 * d
+            val isz = min(min(30 * d * Mix.iconScale, w * 0.85f), area)
+            Icons.draw(c, s.icon, x0 + w / 2, 2 * d + area / 2, isz, fg, fill)
+        }
         text.color = fg; text.textAlign = Paint.Align.CENTER
         text.textSize = min(if (hasIcon) 12.5f * d else 15 * d, w / 4.2f)
-        val nameY = if (hasIcon) 44 * d else 31 * d
+        val nameY = if (hasIcon) headerH - 6 * d else headerH / 2 + 6 * d
         c.drawText(fit(s.display, w - 8 * d), x0 + w / 2, nameY, text)
         text.textAlign = Paint.Align.LEFT
 
@@ -479,9 +483,11 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         }
         val key = when { mode == 0 -> "m_lr"; mode <= 6 -> "m_mon$mode"; else -> "m_fx${mode - 6}" }
         if (Icons.has(key)) {
-            Icons.draw(c, key, x0 + w / 2, 21 * d, min(32 * d, w * 0.6f), accent, fill)
+            val area = headerH - 16 * d
+            val isz = min(min(32 * d * Mix.iconScale, w * 0.75f), area)
+            Icons.draw(c, key, x0 + w / 2, 4 * d + area / 2, isz, accent, fill)
             text.color = Color.WHITE; text.textSize = 10 * d; text.textAlign = Paint.Align.CENTER
-            c.drawText(fit(label, w - 12 * d), x0 + w / 2, 46 * d, text)
+            c.drawText(fit(label, w - 12 * d), x0 + w / 2, headerH - 4 * d, text)
             text.textAlign = Paint.Align.LEFT
         } else {
             text.color = accent; text.textSize = 10 * d

@@ -176,6 +176,8 @@ object Mix {
     val cache = LinkedHashMap<String, Any>()
     // Rack de efectos: tipo cargado en cada FX 1-4 y sus parametros (normalizado, o indice si es lista)
     val fxType = IntArray(4) { -1 }
+    /** Tamano de los iconos de canal: 0.8 chico, 1 normal, 1.5 grande, 2 extra grande. */
+    var iconScale = 1f
     val fxPar = Array(4) { FloatArray(64) }
     val fxL = FloatArray(4) { -90f }
     val fxR = FloatArray(4) { -90f }

@@ -405,14 +405,19 @@ class RackCard(ctx: Context, private val n: Int, private val onTap: (Boolean) ->
         tp.typeface = Typeface.DEFAULT_BOLD
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (e.action == MotionEvent.ACTION_UP) {
-            val down = e.x > width - 90 * d && e.y < 60 * d
-            onTap(down)
+    private val gd = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            onTap(e.x > width - 90 * d && e.y < 60 * d); return true
         }
-        return true
-    }
+        override fun onLongPress(e: MotionEvent) {
+            performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+            onTap(true)
+        }
+    })
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean = gd.onTouchEvent(e)
 }
 
 /** Panel tipo equipo fisico con perillas grandes, chicas, interruptores y pantalla. */

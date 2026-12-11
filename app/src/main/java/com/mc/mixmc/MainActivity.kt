@@ -116,6 +116,7 @@ class MainActivity : Activity() {
         Mix.zoneLo = prefs.getFloat("zoneLo", -18f)
         Mix.zoneHi = prefs.getFloat("zoneHi", -12f)
         Mix.peakHoldMs = prefs.getInt("peakHoldS", 7) * 1000L
+        Mix.iconScale = prefs.getFloat(if (isTablet) "iconScale_t" else "iconScale_p", if (isTablet) 1.5f else 1f)
         Mix.muteLock = prefs.getBoolean("muteLock", false)
         Mix.fineMode = prefs.getBoolean("fineMode", false)
         for (st in Mix.strips) {
@@ -1138,6 +1139,29 @@ class MainActivity : Activity() {
         }
         paintPh()
         box.addView(phRow)
+
+        box.addView(label("TAMAÑO DE ÍCONOS", 13f, cGreen))
+        box.addView(label("Tamaño de los dibujos en la cabecera de cada canal y del master. Se guarda aparte en celular y tablet."))
+        val isOpts = floatArrayOf(0.8f, 1f, 1.5f, 2f)
+        val isNames = arrayOf("Chico", "Normal", "Grande", "Extra grande")
+        val isRow = row()
+        val isChips = ArrayList<TextView>()
+        fun paintIs() {
+            for ((i, c) in isChips.withIndex()) {
+                val on = kotlin.math.abs(isOpts[i] - Mix.iconScale) < 0.01f
+                setChip(c, if (on) cGreen else cBtn, if (on) Color.BLACK else Color.WHITE)
+            }
+        }
+        for ((i, o) in isOpts.withIndex()) {
+            val c = chip(isNames[i]) {
+                Mix.iconScale = o
+                prefs.edit().putFloat(if (isTablet) "iconScale_t" else "iconScale_p", o).apply()
+                paintIs(); mixer.invalidate()
+            }
+            isChips.add(c); isRow.addView(c)
+        }
+        paintIs()
+        box.addView(isRow)
 
         box.addView(label("MODO GAIN · ZONA IDEAL", 13f, cGreen))
         box.addView(label("Rango en dB donde quieres los picos de entrada al ajustar la ganancia."))
