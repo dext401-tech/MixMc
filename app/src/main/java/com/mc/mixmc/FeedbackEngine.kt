@@ -196,7 +196,8 @@ class FeedbackEngine(private val client: XAirClient, private val listener: (FbEv
         val n = frames.first().size
         val out = FloatArray(n)
         for (f in frames) for (i in 0 until n) out[i] += f.getOrElse(i) { -90f }
-        for (i in 0 until n) out[i] /= frames.size
+        val cnt = frames.size.toFloat()
+        for (i in 0 until n) out[i] = out[i] / cnt
         return out
     }
 
