@@ -2572,6 +2572,20 @@ class MainActivity : Activity() {
     }
 
     /** Boton que alterna entre dos textos (ej. COMP / EXP). */
+    /** Fila a la derecha de las pestanas para botones de la pagina (GATE ON, KEY, etc.). */
+    private var ovExtra: LinearLayout? = null
+
+    private fun addCycleTop(a: String, b: String, get: () -> Int, set: (Int) -> Unit) {
+        val ex = ovExtra ?: return
+        val c = chip(a) { set(if (get() == 0) 1 else 0); refreshOverview() }
+        ex.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(6) })
+        ovFast.add {
+            val on = get() != 0
+            c.text = if (on) b else a
+            setChip(c, if (on) ovAcc else cBtn, if (on) onAcc() else Color.WHITE)
+        }
+    }
+
     private fun addCycle(parent: LinearLayout, a: String, b: String, get: () -> Int, set: (Int) -> Unit) {
         val c = chip(a) { set(if (get() == 0) 1 else 0); refreshOverview() }
         c.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(px(2), px(2), px(2), px(2)) }
@@ -2693,7 +2707,12 @@ class MainActivity : Activity() {
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val tabRow = row()
         tabScroll.addView(tabRow)
-        if (!eqFull) root.addView(tabScroll)
+        val tabLine = row()
+        tabLine.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val extra = row()
+        tabLine.addView(extra)
+        ovExtra = extra
+        if (!eqFull) root.addView(tabLine)
         for (t in tabsFor(s)) {
             val c = chip(tabNames[t]) { setOvTab(t) }
             tabRow.addView(c)
@@ -2891,11 +2910,9 @@ class MainActivity : Activity() {
 
     private fun pageGate(s: Strip, content: LinearLayout) {
         val b = s.base
-        val g = box(content, "Gate", if (isTablet) 1.3f else 2.1f)
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        g.addView(top)
-        addCycle(top, "GATE OFF", "GATE ON", { if (s.gateOn) 1 else 0 }, { i -> s.gateOn = i == 1; sendI("$b/gate/on", i) })
-        addCycle(top, "KEY OFF", "KEY ON", { ci("$b/gate/filter/on") }, { i -> sendI("$b/gate/filter/on", i) })
+        val g = box(content, null, if (isTablet) 1.3f else 2.1f)
+        addCycleTop("GATE OFF", "GATE ON", { if (s.gateOn) 1 else 0 }, { i -> s.gateOn = i == 1; sendI("$b/gate/on", i) })
+        addCycleTop("KEY OFF", "KEY ON", { ci("$b/gate/filter/on") }, { i -> sendI("$b/gate/filter/on", i) })
         val gg = DynView(this).apply {
             isGate = true; accent = ovAcc
             onThreshold = { db -> s.gateThr = Conv.gateThrF(db); sendF("$b/gate/thr", s.gateThr) }
@@ -3104,11 +3121,9 @@ class MainActivity : Activity() {
 
     private fun pageComp(s: Strip, content: LinearLayout) {
         val b = s.base
-        val c = box(content, "Compresor", if (isTablet) 1.3f else 2.1f)
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        c.addView(top)
-        addCycle(top, "COMP OFF", "COMP ON", { if (s.dynOn) 1 else 0 }, { i -> s.dynOn = i == 1; sendI("$b/dyn/on", i) })
-        addCycle(top, "KEY OFF", "KEY ON", { ci("$b/dyn/filter/on") }, { i -> sendI("$b/dyn/filter/on", i) })
+        val c = box(content, null, if (isTablet) 1.3f else 2.1f)
+        addCycleTop("COMP OFF", "COMP ON", { if (s.dynOn) 1 else 0 }, { i -> s.dynOn = i == 1; sendI("$b/dyn/on", i) })
+        addCycleTop("KEY OFF", "KEY ON", { ci("$b/dyn/filter/on") }, { i -> sendI("$b/dyn/filter/on", i) })
         val cg = DynView(this).apply {
             isGate = false; accent = ovAcc
             onThreshold = { db -> s.dynThr = Conv.dynThrF(db); sendF("$b/dyn/thr", s.dynThr) }
