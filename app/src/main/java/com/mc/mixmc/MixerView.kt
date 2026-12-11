@@ -380,10 +380,10 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         c.drawRoundRect(rect, 7 * d, 7 * d, fill)
         val fg = if (lum(fill.color) > 0.6f) Color.parseColor("#14161B") else Color.WHITE
         val hasIcon = s.icon.isNotEmpty()
-        if (hasIcon) Icons.draw(c, s.icon, x0 + w / 2, 15 * d, min(22 * d, w * 0.5f), fg, fill)
+        if (hasIcon) Icons.draw(c, s.icon, x0 + w / 2, 17 * d, min(30 * d, w * 0.75f), fg, fill)
         text.color = fg; text.textAlign = Paint.Align.CENTER
         text.textSize = min(if (hasIcon) 12.5f * d else 15 * d, w / 4.2f)
-        val nameY = if (hasIcon) 41 * d else 31 * d
+        val nameY = if (hasIcon) 44 * d else 31 * d
         c.drawText(fit(s.display, w - 8 * d), x0 + w / 2, nameY, text)
         text.textAlign = Paint.Align.LEFT
 

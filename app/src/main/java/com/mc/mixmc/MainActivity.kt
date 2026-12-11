@@ -113,6 +113,7 @@ class MainActivity : Activity() {
         engine.overDb = prefs.getFloat("overDb", 6f)
         (prefs.getString("fbExclude", "") ?: "").split(",").mapNotNull { it.toIntOrNull() }.forEach { engine.excluded.add(it) }
 
+        Icons.init(this)
         buildUi()
         client.start()
         engine.applyConfig()

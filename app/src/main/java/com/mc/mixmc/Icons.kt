@@ -13,19 +13,39 @@ object Icons {
     class Item(val key: String, val name: String)
 
     val groups: List<Pair<String, List<Item>>> = listOf(
-        "Voces" to listOf(Item("voz", "Voz"), Item("coro", "Coro"), Item("mic", "Micrófono"), Item("diadema", "Diadema")),
-        "Batería" to listOf(Item("bombo", "Bombo"), Item("tarola", "Tarola"), Item("tom", "Tom"), Item("hihat", "Hi-hat"),
-            Item("overhead", "Platillos"), Item("bateria", "Batería")),
-        "Norteño y banda" to listOf(Item("acordeon", "Acordeón"), Item("bajosexto", "Bajo sexto"), Item("bajoquinto", "Bajo quinto"),
-            Item("tuba", "Tuba"), Item("requinto", "Requinto")),
-        "Percusión" to listOf(Item("congas", "Congas"), Item("timbales", "Timbales"), Item("guiro", "Güiro"), Item("percusion", "Percusión")),
-        "Cuerdas" to listOf(Item("guitarra", "Guitarra"), Item("electrica", "Guitarra eléctrica"), Item("bajo", "Bajo eléctrico"),
-            Item("violin", "Violín"), Item("contrabajo", "Contrabajo")),
-        "Alientos" to listOf(Item("trompeta", "Trompeta"), Item("trombon", "Trombón"), Item("clarinete", "Clarinete"),
-            Item("sax", "Saxofón"), Item("flauta", "Flauta")),
-        "Teclados" to listOf(Item("piano", "Piano"), Item("teclado", "Teclado")),
-        "Otros" to listOf(Item("usb", "USB / pistas"), Item("laptop", "Computadora"), Item("fx", "Efectos"), Item("ambiente", "Ambiente"))
+        "Norteño" to listOf(Item("acordeon", "Acordeón"), Item("bajoquinto", "Bajo quinto"), Item("bajosexto", "Bajo sexto"),
+            Item("tuba", "Tuba"), Item("requinto", "Requinto"), Item("contrabajo", "Tololoche")),
+        "Voces y música" to listOf(Item("voz", "Voz"), Item("mic", "Micrófono"), Item("coro", "Coro"), Item("diadema", "Diadema"),
+            Item("bluetooth", "Bluetooth"), Item("usb", "USB / pistas"), Item("laptop", "Computadora")),
+        "Batería" to listOf(Item("bombo", "Bombo"), Item("tarola", "Tarola"), Item("tom1", "Tom 1"), Item("tom2", "Tom 2"),
+            Item("tom3", "Tom 3 (piso)"), Item("hihat", "Hi-hat"), Item("overhead", "Platillos"), Item("bateria", "Batería"),
+            Item("octapad", "Octapad")),
+        "Banda" to listOf(Item("tambora", "Tambora"), Item("trompeta", "Trompeta"), Item("trombon", "Trombón"),
+            Item("clarinete", "Clarinete"), Item("sax", "Saxofón"), Item("charcheta", "Charcheta")),
+        "Mariachi" to listOf(Item("violin", "Violín"), Item("guitarron", "Guitarrón"), Item("vihuela", "Vihuela"), Item("guitarra", "Guitarra")),
+        "Percusión" to listOf(Item("congas", "Congas"), Item("timbales", "Timbales"), Item("guiro", "Güiro"), Item("percusion", "Maracas")),
+        "Cuerdas y teclados" to listOf(Item("electrica", "Guitarra eléctrica"), Item("bajo", "Bajo eléctrico"), Item("flauta", "Flauta"),
+            Item("piano", "Piano"), Item("teclado", "Teclado")),
+        "Otros" to listOf(Item("fx", "Efectos"), Item("ambiente", "Ambiente"))
     )
+
+    private val bitmaps = HashMap<String, android.graphics.Bitmap>()
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val dst = RectF()
+
+    /** Carga los dibujos a color (res/drawable-nodpi/inst_*.png). */
+    fun init(ctx: Context) {
+        if (bitmaps.isNotEmpty()) return
+        for ((_, items) in groups + listOf("" to listOf(Item("tom", "Tom")))) for (it in items) {
+            val id = ctx.resources.getIdentifier("inst_${it.key}", "drawable", ctx.packageName)
+            if (id != 0) {
+                try {
+                    val o = android.graphics.BitmapFactory.Options().apply { inScaled = false }
+                    android.graphics.BitmapFactory.decodeResource(ctx.resources, id, o)?.let { b -> bitmaps[it.key] = b }
+                } catch (_: Exception) { }
+            }
+        }
+    }
 
     fun nameOf(key: String) = groups.flatMap { it.second }.firstOrNull { it.key == key }?.name ?: ""
 
@@ -34,6 +54,14 @@ object Icons {
 
     /** Dibuja el icono centrado en (cx, cy) dentro de un cuadro de lado [s]. */
     fun draw(c: Canvas, key: String, cx: Float, cy: Float, s: Float, color: Int, p: Paint) {
+        val bmp = bitmaps[key]
+        if (bmp != null) {
+            val k = minOf(s / bmp.width, s / bmp.height)
+            val w = bmp.width * k; val h = bmp.height * k
+            dst.set(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+            c.drawBitmap(bmp, null, dst, bmpPaint)
+            return
+        }
         val u = s / 24f // unidad: el icono se disena en una cuadricula de 24x24
         fun x(v: Float) = cx + (v - 12f) * u
         fun y(v: Float) = cy + (v - 12f) * u
