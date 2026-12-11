@@ -476,7 +476,7 @@ class DynView(ctx: Context) : View(ctx) {
     private var draggingThr = false
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (compact || onThreshold == null) return false
+        if (compact || onThreshold == null) return super.onTouchEvent(e)
         layoutG()
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -563,12 +563,12 @@ object MeterStyle {
     val GREEN = Color.parseColor("#27A85A")    // -40 .. -18: limpia
     val BGREEN = Color.parseColor("#4CF58A")   // -18 .. -12: zona ideal
     val YELLOW = Color.parseColor("#FFD23F")   // -12 .. -3: cerca del limite
-    val RED = Color.parseColor("#FF3B3B")      // -3 .. 0: peligro
-    val CLIP = Color.parseColor("#FF1F7A")     // 0: saturando (tinto fosforescente)
+    val ORANGE = Color.parseColor("#FF7A1A")   // -3 .. casi 0: muy cerca, sin distorsion
+    val CLIP = Color.parseColor("#FF1744")     // 0: saturando (rojo fosforescente)
 
     fun color(db: Float): Int = when {
-        db >= -0.5f -> CLIP
-        db >= -3f -> RED
+        db >= -0.2f -> CLIP
+        db >= -3f -> ORANGE
         db >= -12f -> YELLOW
         db >= -18f -> BGREEN
         db >= -40f -> GREEN
@@ -587,7 +587,7 @@ object MeterStyle {
         p.style = Paint.Style.FILL
         p.color = 0xFF05070A.toInt()
         c.drawRect(left, top, right, bottom, p)
-        val clip = db >= -0.5f || peakDb >= -0.5f
+        val clip = db >= -0.2f || peakDb >= -0.2f
         for (k in 0 until n) {
             val lo = -60f + k * 2f
             val y1 = bottom - k * segH
@@ -609,7 +609,7 @@ object MeterStyle {
         val gap = 2f * density
         val segW = (right - left) / n
         p.style = Paint.Style.FILL
-        val clip = db >= -0.5f || peakDb >= -0.5f
+        val clip = db >= -0.2f || peakDb >= -0.2f
         for (k in 0 until n) {
             val lo = -60f + k * 2f
             val x0 = left + k * segW

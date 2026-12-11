@@ -104,6 +104,12 @@ class MainActivity : Activity() {
         Mix.zoneLo = prefs.getFloat("zoneLo", -18f)
         Mix.zoneHi = prefs.getFloat("zoneHi", -12f)
         Mix.peakHoldMs = prefs.getInt("peakHoldS", 7) * 1000L
+        Mix.muteLock = prefs.getBoolean("muteLock", false)
+        Mix.fineMode = prefs.getBoolean("fineMode", false)
+        for (st in Mix.strips) {
+            st.icon = prefs.getString("icon_${st.id}", "") ?: ""
+            st.appColor = prefs.getInt("col_${st.id}", -1)
+        }
         engine.overDb = prefs.getFloat("overDb", 6f)
         (prefs.getString("fbExclude", "") ?: "").split(",").mapNotNull { it.toIntOrNull() }.forEach { engine.excluded.add(it) }
 
@@ -270,53 +276,29 @@ class MainActivity : Activity() {
         val root = FrameLayout(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        // Barra de arriba: conexion, capas (pestañas) y utilidades
         val top = row().apply { setPadding(px(4), px(2), px(4), 0) }
         statusView = chip("● Conectar") { showConnectDialog() }
         top.addView(statusView)
-
-        val mixScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val mixBar = row()
-        for (m in 0..10) {
-            val b = chip(Mix.mixShort(m)) { if (!mixer.locked) setMode(m) }
-            if (m > 0) b.setOnLongClickListener { if (!mixer.locked) renameMix(m); true }
-            mixButtons.add(b)
-            mixBar.addView(b)
-        }
-        val gainBtn = chip("GAIN") { if (!mixer.locked) setMode(11) }
-        mixButtons.add(gainBtn)
-        mixBar.addView(gainBtn)
-        mixScroll.addView(mixBar)
-        top.addView(mixScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
+        val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        tabBar = row().apply { setPadding(px(2), 0, px(2), 0) }
+        tabScroll.addView(tabBar)
+        top.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(chip("⟲ Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() })
         lockBtn = chip("🔓") { toggleLock() }
         top.addView(lockBtn)
-        top.addView(chip("🎬 Escenas") { showScenes() })
-        top.addView(chip("🩺 Diagnóstico") { openDiag() })
+        top.addView(chip("🎬") { showScenes() })
+        top.addView(chip("🩺") { openDiag() })
         top.addView(chip("⚙") { showSettings() })
         col.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val tabRow = row()
-        val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        tabBar = row().apply { setPadding(px(4), 0, px(4), px(2)) }
-        tabScroll.addView(tabBar)
-        tabRow.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        for (n in 1..4) {
-            val mg = chip("M$n") {
-                if (mixer.locked) return@chip
-                val nv = !Mix.muteGrp[n - 1]
-                Mix.muteGrp[n - 1] = nv
-                sendI("/config/mute/$n", if (nv) 1 else 0)
-                refreshMuteGroups()
-            }
-            muteGrpChips.add(mg)
-            tabRow.addView(mg)
-        }
-        tabRow.addView(chip("⟲ Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() })
-        col.addView(tabRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
+        // Canales + panel derecho de botones
+        val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        col.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         mixer = MixerView(this, this)
         mixer.scrollLock = prefs.getBoolean("scrollLock", false)
-        col.addView(mixer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        body.addView(mixer, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        body.addView(buildSidePanel(), LinearLayout.LayoutParams(px(if (isTablet) 210 else 156), ViewGroup.LayoutParams.MATCH_PARENT))
         root.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         panel = FrameLayout(this).apply {
@@ -373,6 +355,71 @@ class MainActivity : Activity() {
     }
 
     private val muteGrpChips = ArrayList<TextView>()
+    private lateinit var fbBtn: TextView
+    private lateinit var muteLockBtn: TextView
+    private lateinit var fineBtn: TextView
+
+    private fun panelBtn(text: String, onClick: () -> Unit): TextView {
+        val tv = chip(text, onClick = onClick)
+        tv.setSingleLine(false)
+        tv.maxLines = 2
+        tv.textSize = 13f
+        tv.setPadding(px(2), px(2), px(2), px(2))
+        tv.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { setMargins(px(2), px(2), px(2), px(2)) }
+        return tv
+    }
+
+    /** Panel derecho estilo Mixing Station: mute groups, utilidades, LR, monitores, FX y GAIN. */
+    private fun buildSidePanel(): View {
+        val p = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(3), px(3), px(4), px(3))
+        }
+        fun prow(weight: Float = 1f): LinearLayout {
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            p.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, weight))
+            return r
+        }
+        // Mute groups
+        val mg = prow(0.85f)
+        for (n in 1..4) {
+            val b = panelBtn("$n") {
+                if (mixer.locked) return@panelBtn
+                val nv = !Mix.muteGrp[n - 1]
+                Mix.muteGrp[n - 1] = nv
+                sendI("/config/mute/$n", if (nv) 1 else 0)
+                refreshMuteGroups()
+            }
+            b.textSize = 16f
+            muteGrpChips.add(b); mg.addView(b)
+        }
+        // Utilidades
+        val ut = prow(0.85f)
+        fbBtn = panelBtn("fb") { engine.setEnabled(!engine.enabled); refreshMixButtons() }
+        muteLockBtn = panelBtn("mute\nlock") {
+            Mix.muteLock = !Mix.muteLock
+            prefs.edit().putBoolean("muteLock", Mix.muteLock).apply()
+            refreshMixButtons()
+        }
+        fineBtn = panelBtn("Fino") {
+            Mix.fineMode = !Mix.fineMode
+            prefs.edit().putBoolean("fineMode", Mix.fineMode).apply()
+            refreshMixButtons()
+        }
+        ut.addView(fbBtn); ut.addView(muteLockBtn); ut.addView(fineBtn)
+        // Mezclas: LR, MON 1-6, FX 1-4 y GAIN (mismo orden de indices que setMode)
+        val btns: List<TextView> = (0..11).map { m ->
+            val b = panelBtn(if (m == 11) "GAIN" else Mix.mixShort(m)) { if (!mixer.locked) setMode(m) }
+            if (m in 1..10) b.setOnLongClickListener { if (!mixer.locked) renameMix(m); true }
+            b
+        }
+        mixButtons.addAll(btns)
+        prow().addView(btns[0])
+        for (k in 0..2) { val r = prow(); r.addView(btns[1 + k * 2]); r.addView(btns[2 + k * 2]) }
+        for (k in 0..1) { val r = prow(); r.addView(btns[7 + k * 2]); r.addView(btns[8 + k * 2]) }
+        prow().addView(btns[11])
+        return p
+    }
 
     private fun refreshMuteGroups() {
         for ((i, c) in muteGrpChips.withIndex()) {
@@ -382,6 +429,13 @@ class MainActivity : Activity() {
 
     private fun refreshMixButtons() {
         refreshMuteGroups()
+        if (this::fbBtn.isInitialized) {
+            setChip(fbBtn, if (engine.enabled) Color.parseColor("#1F3A8A") else cBtn, if (engine.enabled) Color.WHITE else cMuted)
+            fbBtn.text = if (engine.enabled) "fb\nON" else "fb\nOFF"
+            setChip(muteLockBtn, if (Mix.muteLock) Color.parseColor("#3F7BFF") else cBtn, if (Mix.muteLock) Color.WHITE else cMuted)
+            setChip(fineBtn, if (Mix.fineMode) Color.parseColor("#2E5C3C") else cBtn, if (Mix.fineMode) Color.WHITE else cMuted)
+            fineBtn.text = if (Mix.fineMode) "Fino\nON" else "Fino\nOFF"
+        }
         for ((m, b) in mixButtons.withIndex()) {
             if (m == 11) {
                 b.text = "GAIN"
@@ -393,7 +447,7 @@ class MainActivity : Activity() {
                 m <= 6 -> Mix.busName[m - 1]
                 else -> Mix.fxName[m - 7]
             }
-            b.text = if (name.isNotBlank()) "${Mix.mixShort(m)} · $name" else Mix.mixShort(m)
+            b.text = if (name.isNotBlank()) "${Mix.mixShort(m)}\n$name" else Mix.mixShort(m)
             if (!Mix.gainMode && m == Mix.mode) setChip(b, mixer.accentFor(m), Color.BLACK) else setChip(b, cBtn, Color.WHITE)
         }
     }
@@ -629,6 +683,7 @@ class MainActivity : Activity() {
     }
 
     fun toggleMute(s: Strip) {
+        if (Mix.muteLock) { toast("Mutes bloqueados (mute lock)"); return }
         s.on = !s.on
         sendI("${s.base}/mix/on", if (s.on) 1 else 0)
         mixer.invalidate()
@@ -641,6 +696,7 @@ class MainActivity : Activity() {
     }
 
     fun toggleMasterMute() {
+        if (Mix.muteLock) { toast("Mutes bloqueados (mute lock)"); return }
         val n = !Mix.masterOn()
         Mix.setMasterOn(n)
         sendI(Mix.masterOnAddr(), if (n) 1 else 0)
@@ -656,6 +712,111 @@ class MainActivity : Activity() {
             .setPositiveButton("Cambiar") { _, _ ->
                 Mix.busTap[m - 1] = nv
                 for (s in Mix.strips) if (s.kind != Kind.FXR) sendI(String.format("%s/mix/%02d/tap", s.base, m), nv)
+                mixer.invalidate()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    fun setPan(s: Strip, v: Float) {
+        sendF("${s.base}/mix/pan", v)
+    }
+
+    fun openStripTab(s: Strip, tab: Int) = openOverview(s, tab)
+
+    /** Presion larga en el nombre del canal: color, dibujo y nombre. */
+    fun stripStyleMenu(s: Strip) {
+        dlg().setTitle(s.display)
+            .setItems(arrayOf("🎨 Color del canal", "🎸 Instrumento (dibujo)", "✏️ Nombre", "↺ Quitar color y dibujo")) { _, which ->
+                when (which) {
+                    0 -> pickColor(s)
+                    1 -> pickIcon(s)
+                    2 -> renameStrip(s)
+                    3 -> {
+                        s.icon = ""; s.appColor = -1
+                        prefs.edit().remove("icon_${s.id}").remove("col_${s.id}").apply()
+                        mixer.invalidate()
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun pickColor(s: Strip) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(14), px(10), px(14), px(4)) }
+        val send = CheckBox(this).apply {
+            text = "Mandar también a la consola (la XR18 solo tiene 8 colores)"
+            setTextColor(Color.WHITE); isChecked = prefs.getBoolean("sendColor", false)
+        }
+        var dialog: AlertDialog? = null
+        for (r in 0..3) {
+            val rr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (cI in 0..3) {
+                val idx = r * 4 + cI
+                val sw = View(this).apply {
+                    background = roundBg(Mix.PALETTE[idx], 10)
+                    setOnClickListener {
+                        s.appColor = idx
+                        prefs.edit().putInt("col_${s.id}", idx).putBoolean("sendColor", send.isChecked).apply()
+                        if (send.isChecked) sendI("${s.base}/config/color", Mix.PALETTE_XR[idx])
+                        mixer.invalidate()
+                        dialog?.dismiss()
+                    }
+                }
+                rr.addView(sw, LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(4), px(4), px(4), px(4)) })
+            }
+            box.addView(rr)
+        }
+        box.addView(send)
+        dialog = dlg().setTitle("Color de ${s.display}").setView(box)
+            .setNeutralButton("Color de la consola") { _, _ ->
+                s.appColor = -1; prefs.edit().remove("col_${s.id}").apply(); mixer.invalidate()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun pickIcon(s: Strip) {
+        val sv = ScrollView(this)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(10), px(6), px(10), px(6)) }
+        sv.addView(box)
+        var dialog: AlertDialog? = null
+        for ((title, items) in Icons.groups) {
+            box.addView(label(title, 13f, cGreen))
+            var rr: LinearLayout? = null
+            for ((k, item) in items.withIndex()) {
+                if (k % 4 == 0) {
+                    rr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    box.addView(rr)
+                }
+                val cell = IconCell(this, item.key, item.name)
+                cell.selectedCell = s.icon == item.key
+                cell.setOnClickListener {
+                    s.icon = item.key
+                    prefs.edit().putString("icon_${s.id}", item.key).apply()
+                    mixer.invalidate()
+                    dialog?.dismiss()
+                }
+                rr?.addView(cell, LinearLayout.LayoutParams(0, px(84), 1f).apply { setMargins(px(2), px(2), px(2), px(2)) })
+            }
+            val left = 4 - items.size % 4
+            if (left in 1..3) for (k in 0 until left) rr?.addView(View(this), LinearLayout.LayoutParams(0, px(84), 1f))
+        }
+        dialog = dlg().setTitle("Instrumento de ${s.display}").setView(sv)
+            .setNeutralButton("Sin dibujo") { _, _ ->
+                s.icon = ""; prefs.edit().remove("icon_${s.id}").apply(); mixer.invalidate()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun renameStrip(s: Strip) {
+        val et = EditText(this).apply { setText(s.name); setSingleLine(); hint = "Ej. Voz 1, Acordeón" }
+        dlg().setTitle("Nombre de ${s.shortLabel}").setView(et)
+            .setPositiveButton("Guardar") { _, _ ->
+                val n = et.text.toString().trim().take(12)
+                s.name = n
+                sendS("${s.base}/config/name", n)
                 mixer.invalidate()
             }
             .setNegativeButton("Cancelar", null)
@@ -2063,6 +2224,7 @@ class MainActivity : Activity() {
             val gc = box(content, "GATE", 1.1f) { setOvTab(3) }
             addToggle(gc, "Gate", { s.gateOn }, { v -> s.gateOn = v; sendI("${s.base}/gate/on", if (v) 1 else 0) })
             val gg = DynView(this).apply { isGate = true; compact = true; accent = cGreen }
+            gg.setOnClickListener { setOvTab(3) }
             gc.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             bindDyn(s, gg, null, true)
         }
@@ -2072,6 +2234,7 @@ class MainActivity : Activity() {
         val eq = EqView(this)
         eq.bands = s.bands
         eq.showLabels = false
+        eq.tapOnly = true
         if (isCh) ovFast.add { eq.lowCutHz = Conv.hpfHz(s.hpf); eq.lowCutOn = s.hpOn }
         eq.onBandChanged = { i ->
             val b = s.bands[i]
@@ -2086,6 +2249,7 @@ class MainActivity : Activity() {
             val cc = box(content, "COMP", 1.1f) { setOvTab(5) }
             addToggle(cc, "Comp", { s.dynOn }, { v -> s.dynOn = v; sendI("${s.base}/dyn/on", if (v) 1 else 0) })
             val cg = DynView(this).apply { isGate = false; compact = true; accent = cGreen }
+            cg.setOnClickListener { setOvTab(5) }
             cc.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             bindDyn(s, cg, null, false)
         }

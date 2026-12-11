@@ -35,12 +35,13 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val rect = RectF()
 
-    private val headerH get() = 48 * d
-    private val muteH get() = 34 * d
-    private val soloH get() = 28 * d
+    private val headerH get() = 50 * d
+    private val muteH get() = 30 * d
+    private val panH get() = 22 * d
+    private val gainH get() = 18 * d
     private val gap get() = 4 * d
-    private val valueH get() = 22 * d
-    private val faderTop get() = headerH + muteH + soloH + gap * 4 + 26 * d
+    private val valueH get() = 30 * d
+    private val faderTop get() = headerH + muteH + panH + gainH + gap * 5 + 24 * d
     private val faderBottom get() = height - valueH - 14 * d
     private val masterW get() = max(stripW * 1.3f, 92 * d)
     private val stripsAreaW get() = width - masterW
@@ -261,7 +262,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         text.textSize = 13 * d; text.textAlign = Paint.Align.RIGHT; text.color = Color.parseColor("#9AA3B5")
         val hint = when {
             pk <= -89f -> "Sin señal"
-            pk >= -0.5f -> "¡SATURANDO! Baja la ganancia"
+            pk >= -0.2f -> "¡SATURANDO! Baja la ganancia"
             pk >= -3f -> "¡Muy alto! Baja la ganancia"
             pk > Mix.zoneHi -> "Un poco alto"
             pk >= Mix.zoneLo -> "En la zona ideal ✓"
@@ -356,41 +357,82 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         c.drawRect(rect.left + 3 * d, vy - 1.5f * d, rect.right - 3 * d, vy + 1.5f * d, fill)
     }
 
+    private fun lum(c: Int): Float =
+        (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+
     private fun drawChannel(c: Canvas, s: Strip, x0: Float, w: Float, now: Long) {
         val mode = Mix.mode
         val accent = if (Mix.gainMode) Color.parseColor("#FF9A2E") else accentFor(mode)
-        // Fondo
+        val col = Mix.stripColor(s)
+        val custom = s.appColor >= 0
+        // Fondo (teñido con el color del canal, estilo Pro Tools)
         fill.color = Color.parseColor("#171A21")
         rect.set(x0 + 1.5f * d, 0f, x0 + w - 1.5f * d, height.toFloat())
         c.drawRoundRect(rect, 6 * d, 6 * d, fill)
+        if (custom) {
+            fill.color = (col and 0x00FFFFFF) or 0x2A000000
+            c.drawRoundRect(rect, 6 * d, 6 * d, fill)
+        }
 
-        // Encabezado
-        val col = palette[s.color % 8]
-        fill.color = col
-        c.drawRect(x0 + 1.5f * d, 0f, x0 + w - 1.5f * d, 5 * d, fill)
-        text.color = Color.parseColor("#8A93A6"); text.textSize = 10 * d
-        c.drawText(fit(s.shortLabel, w - 8 * d), x0 + 6 * d, 18 * d, text)
-        text.color = Color.WHITE; text.textSize = min(14 * d, w / 4.5f)
-        c.drawText(fit(s.display, w - 8 * d), x0 + 6 * d, 38 * d, text)
+        // Encabezado de color con dibujo y nombre
+        rect.set(x0 + 2.5f * d, 1.5f * d, x0 + w - 2.5f * d, headerH - 1 * d)
+        fill.color = if (custom || s.color % 8 != 0) col else Color.parseColor("#2A2F3A")
+        c.drawRoundRect(rect, 7 * d, 7 * d, fill)
+        val fg = if (lum(fill.color) > 0.6f) Color.parseColor("#14161B") else Color.WHITE
+        val hasIcon = s.icon.isNotEmpty()
+        if (hasIcon) Icons.draw(c, s.icon, x0 + w / 2, 15 * d, min(22 * d, w * 0.5f), fg, fill)
+        text.color = fg; text.textAlign = Paint.Align.CENTER
+        text.textSize = min(if (hasIcon) 12.5f * d else 15 * d, w / 4.2f)
+        val nameY = if (hasIcon) 41 * d else 31 * d
+        c.drawText(fit(s.display, w - 8 * d), x0 + w / 2, nameY, text)
+        text.textAlign = Paint.Align.LEFT
 
-        // Mute y solo
+        // Mute
         val my = headerH + gap
         drawButton(c, x0, my, w, muteH, "MUTE",
             if (!s.on) Color.parseColor("#E53935") else Color.parseColor("#262B35"),
             if (!s.on) Color.WHITE else Color.parseColor("#8A93A6"))
-        val sy = my + muteH + gap
-        drawButton(c, x0, sy, w, soloH, "SOLO",
-            if (s.solo) Color.parseColor("#FFD23F") else Color.parseColor("#262B35"),
-            if (s.solo) Color.BLACK else Color.parseColor("#8A93A6"))
+
+        // Pan
+        val py0 = my + muteH + gap
+        val pan = Mix.cache["${s.base}/mix/pan"]?.toF() ?: 0.5f
+        rect.set(x0 + 6 * d, py0 + 4 * d, x0 + w - 6 * d, py0 + panH - 4 * d)
+        fill.color = Color.parseColor("#262B35")
+        c.drawRoundRect(rect, 4 * d, 4 * d, fill)
+        val pcx = x0 + w / 2
+        val pxv = rect.left + rect.width() * pan
+        fill.color = (if (custom) col else accent and 0x00FFFFFF or 0xFF000000.toInt())
+        fill.alpha = 150
+        c.drawRect(minOf(pcx, pxv), rect.top + 3 * d, maxOf(pcx, pxv), rect.bottom - 3 * d, fill)
+        fill.alpha = 255
+        fill.color = Color.WHITE
+        c.drawRoundRect(pxv - 3 * d, py0 + 2 * d, pxv + 3 * d, py0 + panH - 2 * d, 2 * d, 2 * d, fill)
+        fill.color = Color.parseColor("#5A606B")
+        c.drawRect(pcx - 0.5f * d, rect.top, pcx + 0.5f * d, rect.bottom, fill)
+
+        // Ganancia de entrada
+        val gy = py0 + panH + gap
+        text.textAlign = Paint.Align.CENTER; text.textSize = min(11.5f * d, w / 4.6f)
+        if (s.kind == Kind.CH) {
+            text.color = Color.parseColor("#FFB766")
+            c.drawText(String.format("%+.1f dB", Conv.gainDb(s.gain)), x0 + w / 2, gy + gainH - 4 * d, text)
+        } else {
+            text.color = Color.parseColor("#555B66")
+            c.drawText("—", x0 + w / 2, gy + gainH - 4 * d, text)
+        }
+        text.textAlign = Paint.Align.LEFT
 
         val value = Mix.stripValue(s)
         val canSend = Mix.stripAddr(s) != null
-        drawFader(c, x0, w, if (canSend) value else 0f, s.meter, if (s.on) accent else Color.parseColor("#777777"), true, s.peakHold, Mix.gainMode)
+        val capCol = if (!s.on) Color.parseColor("#777777") else if (custom && !Mix.gainMode) col else accent
+        drawFader(c, x0, w, if (canSend) value else 0f, s.meter, capCol, true, s.peakHold, Mix.gainMode)
 
-        // Valor
+        // Valor y etiqueta del canal
         text.color = if (canSend) Color.WHITE else Color.parseColor("#555B66")
         text.textSize = 11 * d; text.textAlign = Paint.Align.CENTER
-        c.drawText(if (!canSend) "—" else if (Mix.gainMode) String.format("%+.1f", Conv.gainDb(value)) else Conv.faderText(value), x0 + w / 2, height - 10 * d, text)
+        c.drawText(if (!canSend) "—" else if (Mix.gainMode) String.format("%+.1f", Conv.gainDb(value)) else Conv.faderText(value), x0 + w / 2, height - 17 * d, text)
+        text.color = Color.parseColor("#7C8598"); text.textSize = 9.5f * d
+        c.drawText(fit(s.shortLabel, w - 6 * d), x0 + w / 2, height - 5 * d, text)
         text.textAlign = Paint.Align.LEFT
 
         if (Mix.gainMode && s === gainPin) {
@@ -447,7 +489,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         if (mode in 1..6) {
             val tap = Mix.busTap[mode - 1]
             val lbl = when (tap) { 3 -> "PRE"; 4 -> "POST"; else -> "TAP $tap" }
-            drawButton(c, x0, headerH + gap * 2 + muteH, w, soloH, lbl, Color.parseColor("#2E3A55"), Color.WHITE)
+            drawButton(c, x0, headerH + gap * 2 + muteH, w, panH, lbl, Color.parseColor("#2E3A55"), Color.WHITE)
         }
         val v = Mix.masterValue()
         drawFader(c, x0, w, v, Mix.masterMeter(), accent, true)
@@ -458,7 +500,30 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
 
     // ---------------- Toque ----------------
 
-    private val NONE = 0; private val PENDING = 1; private val SCROLL = 2; private val FADER = 3
+    private val NONE = 0; private val PENDING = 1; private val SCROLL = 2; private val FADER = 3; private val PAN = 4
+    private var startPan = 0.5f
+    private val handlerUi = android.os.Handler(android.os.Looper.getMainLooper())
+    private var longFired = false
+    private val longPress = Runnable {
+        val t = target
+        if (tMode == PENDING && region == 0 && t != null && !onMaster) {
+            longFired = true
+            tMode = NONE
+            app.stripStyleMenu(t)
+        }
+    }
+    private val panTap = DoubleTapper()
+
+    private class DoubleTapper {
+        private var last = 0L
+        private var key = -1
+        fun tap(k: Int): Boolean {
+            val now = android.os.SystemClock.uptimeMillis()
+            val dbl = k == key && now - last < 350
+            last = if (dbl) 0L else now; key = k
+            return dbl
+        }
+    }
     private var tMode = NONE
     private var grab = false
     private var overlayTouch = false
@@ -475,7 +540,8 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
     private fun regionAt(y: Float): Int = when {
         y < headerH -> 0
         y < headerH + gap + muteH -> 1
-        y < headerH + gap * 2 + muteH + soloH -> 2
+        y < headerH + gap * 2 + muteH + panH -> 2
+        y < headerH + gap * 3 + muteH + panH + gainH -> 4
         else -> 3
     }
 
@@ -492,7 +558,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         }
         scaleDet.onTouchEvent(e)
         if (e.pointerCount > 1) {
-            multi = true
+            multi = true; handlerUi.removeCallbacks(longPress)
             tMode = NONE
             return true
         }
@@ -518,12 +584,19 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
                 startVal = if (onMaster) Mix.masterValue() else target?.let { Mix.stripValue(it) } ?: 0f
                 val capY = faderBottom - startVal * (faderBottom - faderTop)
                 grab = region == 3 && abs(e.y - capY) <= 26 * d
+                startPan = target?.let { Mix.cache["${it.base}/mix/pan"]?.toF() } ?: 0.5f
+                longFired = false
+                handlerUi.removeCallbacks(longPress)
+                if (region == 0 && target != null && !onMaster) handlerUi.postDelayed(longPress, 550)
             }
             MotionEvent.ACTION_MOVE -> {
                 velocity?.addMovement(e)
                 if (multi || overlayTouch) return true
                 val dx = e.x - downX; val dy = e.y - downY
-                if (tMode == PENDING) {
+                if (tMode == PENDING && (abs(dx) > slop || abs(dy) > slop)) handlerUi.removeCallbacks(longPress)
+                if (tMode == PENDING && region == 2 && !onMaster && target != null && abs(dx) > slop && abs(dx) > abs(dy)) {
+                    tMode = PAN
+                } else if (tMode == PENDING) {
                     if (region == 3 && grab && abs(dy) > slop && abs(dy) > abs(dx) && (onMaster || target != null)) {
                         tMode = FADER; anchorY = e.y
                     } else if (!onMaster && !scrollLock && abs(dx) > slop && abs(dx) > abs(dy)) {
@@ -531,13 +604,21 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
                     }
                 }
                 when (tMode) {
+                    PAN -> {
+                        val t = target
+                        if (t != null) {
+                            val nv = (startPan + (e.x - downX) / max(1f, stripW * 0.9f)).coerceIn(0f, 1f)
+                            app.setPan(t, if (abs(nv - 0.5f) < 0.02f) 0.5f else nv)
+                            invalidate()
+                        }
+                    }
                     SCROLL -> {
                         scrollPx -= (e.x - lastX)
                         clampScroll()
                         invalidate()
                     }
                     FADER -> {
-                        val range = max(1f, faderBottom - faderTop) * (if (Mix.gainMode && !onMaster) 2f else 1f)
+                        val range = max(1f, faderBottom - faderTop) * (if (Mix.gainMode && !onMaster) 2f else 1f) * (if (Mix.fineMode) 4f else 1f)
                         val v = (startVal + (anchorY - e.y) / range).coerceIn(0f, 1f)
                         if (onMaster) app.setMaster(v) else target?.let { app.setStripLevel(it, v) }
                         invalidate()
@@ -546,7 +627,9 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
                 lastX = e.x
             }
             MotionEvent.ACTION_UP -> {
+                handlerUi.removeCallbacks(longPress)
                 if (overlayTouch) { overlayTouch = false; tMode = NONE; return true }
+                if (longFired) { longFired = false; tMode = NONE; return true }
                 tapY = e.y
                 if (tMode == PENDING && !multi) handleTap()
                 if (tMode == SCROLL) {
@@ -561,6 +644,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
                 invalidate()
             }
             MotionEvent.ACTION_CANCEL -> {
+                handlerUi.removeCallbacks(longPress)
                 velocity?.recycle(); velocity = null
                 tMode = NONE
             }
@@ -593,7 +677,8 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         when (region) {
             0 -> app.openStrip(s)
             1 -> app.toggleMute(s)
-            2 -> app.toggleSolo(s)
+            2 -> if (panTap.tap(s.id)) { app.setPan(s, 0.5f); invalidate() }
+            4 -> if (s.kind == Kind.CH) app.openStripTab(s, 1)
             3 -> when {
                 tapY < faderTop -> { s.peakHold = -90f; s.peakTime = System.currentTimeMillis(); invalidate() }
                 Mix.gainMode -> {

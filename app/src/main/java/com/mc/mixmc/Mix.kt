@@ -43,6 +43,8 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
     var grTime = 0L
     var clipUntil = 0L
     var warnUntil = 0L
+    var icon = ""
+    var appColor = -1
     var fbHz = 0f
     var fbUntil = 0L
     var fbMix = 0
@@ -111,7 +113,7 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
 }
 
 object Mix {
-    const val CLIP_DB = -1f
+    const val CLIP_DB = -0.2f
     const val WARN_DB = -6f
 
     val strips: List<Strip> = ArrayList<Strip>().also { l ->
@@ -129,6 +131,25 @@ object Mix {
     /** Peak hold: milisegundos antes de resetear (0 = infinito). */
     var peakHoldMs = 7000L
     val muteGrp = BooleanArray(4)
+    var muteLock = false
+    var fineMode = false
+
+    /** Paleta de colores para pintar canales completos (estilo Pro Tools). */
+    val PALETTE = intArrayOf(
+        0xFFE53935.toInt(), 0xFFFF7A1A.toInt(), 0xFFFFC928.toInt(), 0xFFB5E61D.toInt(),
+        0xFF33C25A.toInt(), 0xFF19B5A5.toInt(), 0xFF27C6E8.toInt(), 0xFF3F7BFF.toInt(),
+        0xFF6A4CFF.toInt(), 0xFFA64DFF.toInt(), 0xFFE83FD8.toInt(), 0xFFFF6FA5.toInt(),
+        0xFF9C6B3F.toInt(), 0xFF8C94A3.toInt(), 0xFFEDEFF2.toInt(), 0xFF3A3F4B.toInt()
+    )
+    /** Color mas parecido de la XR18 (0-15) para cada color de la paleta. */
+    val PALETTE_XR = intArrayOf(1, 3, 3, 2, 2, 6, 6, 4, 4, 5, 5, 5, 3, 7, 7, 0)
+    private val XR_COLORS = intArrayOf(
+        0xFF5A6070.toInt(), 0xFFFF4D4D.toInt(), 0xFF3DDC84.toInt(), 0xFFFFD23F.toInt(),
+        0xFF4F8BFF.toInt(), 0xFFE056FD.toInt(), 0xFF3FD6E0.toInt(), 0xFFF2F2F2.toInt()
+    )
+
+    fun stripColor(s: Strip): Int =
+        if (s.appColor in PALETTE.indices) PALETTE[s.appColor] else XR_COLORS[(s.color % 16) % 8]
 
     var lrFader = 0f
     var lrOn = true

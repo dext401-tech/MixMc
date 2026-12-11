@@ -50,6 +50,8 @@ class EqView(ctx: Context) : View(ctx) {
     var onLowCut: ((Float) -> Unit)? = null
     var onLongPressBand: ((Int) -> Unit)? = null
     var onGrab: ((Float) -> Unit)? = null
+    /** Version chica (Resumen): cualquier toque abre la pestaña. */
+    var tapOnly = false
 
     private val plot = RectF()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -426,6 +428,10 @@ class EqView(ctx: Context) : View(ctx) {
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val bs = bands
+        if (tapOnly) {
+            if (e.actionMasked == MotionEvent.ACTION_UP) onEmptyTap?.invoke()
+            return true
+        }
         if (bs == null) {
             if (e.actionMasked == MotionEvent.ACTION_DOWN && onEmptyTap != null) { onEmptyTap?.invoke(); return true }
             return false
