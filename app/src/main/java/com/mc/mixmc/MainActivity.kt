@@ -72,6 +72,14 @@ class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
     private lateinit var rackUi: FxRackUi
+    private lateinit var settingsLayer: FrameLayout
+    private lateinit var editLayer: FrameLayout
+    private lateinit var routingUi: RoutingUi
+    private val editSel = LinkedHashSet<Int>()
+    private var editMulti = false
+    private var faderWin: View? = null
+    private var faderWinRefresh: (() -> Unit)? = null
+    private var settingsTab = 0
     private val mixButtons = ArrayList<TextView>()
     private lateinit var tabBar: LinearLayout
     private lateinit var lockBtn: TextView
@@ -116,6 +124,8 @@ class MainActivity : Activity() {
         Mix.zoneLo = prefs.getFloat("zoneLo", -18f)
         Mix.zoneHi = prefs.getFloat("zoneHi", -12f)
         Mix.peakHoldMs = prefs.getInt("peakHoldS", 7) * 1000L
+        Mix.fineFactor = prefs.getFloat("fineFactor", 4f)
+        Mix.ovTint = prefs.getFloat("ovTint", 0.11f)
         Mix.iconScale = prefs.getFloat(if (isTablet) "iconScale_t" else "iconScale_p", if (isTablet) 1.5f else 1f)
         Mix.muteLock = prefs.getBoolean("muteLock", false)
         Mix.fineMode = prefs.getBoolean("fineMode", false)
@@ -165,6 +175,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (settingsLayer.visibility == View.VISIBLE) { closeSettings(); return }
+        if (editLayer.visibility == View.VISIBLE) { closeEditor(); return }
+        if (routingUi.isOpen) { routingUi.close(); return }
+        if (faderWin != null) { closeFaderWin(); return }
         if (rackUi.isOpen) { rackUi.back(); return }
         if (panelKind != 0) closePanel()
         else if (valueBar != null) closeValueBar()
@@ -300,13 +314,17 @@ class MainActivity : Activity() {
         tabBar = row().apply { setPadding(px(2), 0, px(2), 0) }
         tabScroll.addView(tabBar)
         top.addView(tabScroll, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(chip("⟲ Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() })
+        val lbl = isTablet
+        fun tb(kind: String, name: String, f: () -> Unit) = TopBtn(this, kind, name, lbl).apply { setOnClickListener { f() } }
+        val tlp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(3) } }
+        top.addView(tb("picos", "Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() }, tlp())
         lockBtn = chip("🔓") { toggleLock() }
-        top.addView(lockBtn)
-        top.addView(chip("🎛") { rackUi.open() })
-        top.addView(chip("🎬") { showScenes() })
-        top.addView(chip("🩺") { openDiag() })
-        top.addView(chip("⚙") { showSettings() })
+        top.addView(lockBtn, tlp())
+        top.addView(tb("fx", "FX") { rackUi.open() }, tlp())
+        top.addView(tb("escenas", "Escenas") { showScenes() }, tlp())
+        top.addView(tb("ruteo", "Ruteo") { routingUi.open() }, tlp())
+        top.addView(tb("feedback", "Feedback") { openDiag() }, tlp())
+        top.addView(tb("ajustes", if (lbl) "Ajustes" else "") { showSettings() }, tlp())
         col.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         // Canales + panel derecho de botones
@@ -346,6 +364,29 @@ class MainActivity : Activity() {
             isClickable = true
         }
         root.addView(rackLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        settingsLayer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0D0F13"))
+            elevation = 14 * dp
+            isClickable = true
+        }
+        root.addView(settingsLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        editLayer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0D0F13"))
+            elevation = 14 * dp
+            isClickable = true
+        }
+        root.addView(editLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val routeLayer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#0D0F13"))
+            elevation = 14 * dp
+            isClickable = true
+        }
+        root.addView(routeLayer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        routingUi = RoutingUi(this, routeLayer, { a, v -> Mix.cache[a] = v; client.send(a, v) },
+            { l -> client.queryBatch(l) }, { ms, f -> ui.postDelayed({ f() }, ms) })
         rackUi = FxRackUi(this, rackLayer, { a, v -> Mix.cache[a] = v; client.send(a, v) },
             { l -> client.queryBatch(l) }, { ms, f -> ui.postDelayed({ f() }, ms) })
         root.addView(panel, FrameLayout.LayoutParams(pw, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
@@ -751,6 +792,290 @@ class MainActivity : Activity() {
     fun openStripTab(s: Strip, tab: Int) = openOverview(s, tab)
 
     /** Presion larga en el nombre del canal: color, dibujo y nombre. */
+    // ---------------------------------------------------------------- Fader detallado
+    private var faderWinStrip: Strip? = null
+    private var faderWinTick: (() -> Unit)? = null
+    private var faderFine = false
+
+    fun faderWinOpen() = faderWin != null
+
+    fun closeFaderWin() {
+        faderWin?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        faderWin = null; faderWinStrip = null; faderWinTick = null; faderWinRefresh = null
+        mixer.selectedForWin = null
+        mixer.invalidate()
+    }
+
+    fun openFaderWin(s: Strip) {
+        if (Mix.stripAddr(s) == null) { toast("Este canal no tiene fader en esta mezcla"); return }
+        val host = editLayer.parent as? FrameLayout ?: return
+        faderWin?.let { host.removeView(it) }
+        faderWinStrip = s
+        val col = Mix.stripColor(s)
+        val acc = mixer.accentFor(Mix.mode)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply { cornerRadius = 22 * dp; setColor(0xF2181C24.toInt()); setStroke(px(2), 0xFF384050.toInt()) }
+            setPadding(px(16), px(12), px(16), px(12))
+            elevation = 30 * dp
+            isClickable = true
+        }
+        val head = row()
+        val icon = IconCell(this, s.icon, "").apply { bgColor = col }
+        head.addView(icon, LinearLayout.LayoutParams(px(58), px(58)))
+        val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(12), 0, 0, 0) }
+        tcol.addView(label("${s.shortLabel} · ${s.display}", 20f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+        val mixName = when { Mix.mode == 0 -> "fader principal (LR)"; Mix.mode <= 6 -> "fader de MON ${Mix.mode} (envío al monitor ${Mix.mode})"; else -> "envío a FX ${Mix.mode - 6}" }
+        tcol.addView(label(mixName, 13f, acc))
+        head.addView(tcol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val idx = Mix.strips.indexOf(s)
+        head.addView(chip("◀") { Mix.strips.getOrNull(idx - 1)?.let { openFaderWin(it) } })
+        head.addView(chip("▶") { Mix.strips.getOrNull(idx + 1)?.let { openFaderWin(it) } }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(6) })
+        val mute = chip("MUTE") { toggleMute(s); faderWinRefresh?.invoke() }
+        head.addView(mute, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(10) })
+        head.addView(chip("✕") { closeFaderWin() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(6) })
+        card.addView(head)
+        val mrow = row()
+        val meter = BigMeterH(this)
+        mrow.addView(meter, LinearLayout.LayoutParams(0, px(50), 1f))
+        val peakBox = TextView(this).apply {
+            textSize = 17f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
+            background = GradientDrawable().apply { cornerRadius = 10 * dp; setColor(0xFF0E1116.toInt()) }
+        }
+        mrow.addView(peakBox, LinearLayout.LayoutParams(px(110), px(50)).apply { leftMargin = px(10) })
+        card.addView(mrow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = px(8) })
+        val hist = HistoryView(this).apply { accent = acc; thrDb = Mix.zoneHi }
+        card.addView(hist, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 64)).apply { topMargin = px(6) })
+        val valTxt = label("", 18f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER }
+        card.addView(valTxt, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val fader = BigFaderH(this).apply { accent = acc; fine = faderFine; value = Mix.stripValue(s) }
+        fader.onChange = { v -> setStripLevel(s, v); valTxt.text = Conv.faderText(v) + " dB"; mixer.invalidate() }
+        card.addView(fader, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(110)))
+        val br = row()
+        fun stepDb(dd: Float) {
+            val cur = Conv.faderToDb(Mix.stripValue(s)).coerceAtLeast(-90f)
+            val nv = Conv.dbToFader((cur + dd).coerceIn(-90f, 10f))
+            setStripLevel(s, nv); fader.value = nv; fader.invalidate(); valTxt.text = Conv.faderText(nv) + " dB"; mixer.invalidate()
+        }
+        for (dd in floatArrayOf(-3f, -1f, -0.5f, 0.5f, 1f, 3f)) br.addView(chip(if (dd > 0) "+${if (dd % 1f == 0f) dd.toInt() else dd}" else "${if (dd % 1f == 0f) dd.toInt() else dd}") { stepDb(dd) },
+            LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(3), px(4), px(3), px(4)) })
+        br.addView(chip("0 dB") { val nv = Conv.dbToFader(0f); setStripLevel(s, nv); fader.value = nv; fader.invalidate(); valTxt.text = "0.0 dB"; mixer.invalidate() },
+            LinearLayout.LayoutParams(0, px(48), 1.1f).apply { setMargins(px(3), px(4), px(3), px(4)) })
+        lateinit var fineBtn: TextView
+        fineBtn = chip(if (faderFine) "Fino ON" else "Fino OFF", if (faderFine) 0xFF2E5C3C.toInt() else cBtn) {
+            faderFine = !faderFine; fader.fine = faderFine
+            fineBtn.text = if (faderFine) "Fino ON" else "Fino OFF"; setChip(fineBtn, if (faderFine) 0xFF2E5C3C.toInt() else cBtn, Color.WHITE)
+        }
+        br.addView(fineBtn, LinearLayout.LayoutParams(0, px(48), 1.3f).apply { setMargins(px(3), px(4), px(3), px(4)) })
+        card.addView(br)
+        val margin = label("", 14f, cGreen).apply { setTypeface(null, Typeface.BOLD) }
+        val foot = row()
+        foot.addView(margin, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        foot.addView(label("toca otro canal y la ventana cambia a ese canal", 12f, cMuted))
+        card.addView(foot)
+        faderWinRefresh = {
+            setChip(mute, if (!s.on) Color.parseColor("#E53935") else cBtn, Color.WHITE)
+            if (!fader.isDragging) { fader.value = Mix.stripValue(s); fader.invalidate() }
+            valTxt.text = Conv.faderText(Mix.stripValue(s)) + " dB"
+        }
+        faderWinTick = {
+            meter.db = s.meter; meter.peak = s.peakHold; meter.invalidate()
+            hist.push(s.meter, 0f)
+            val pk = s.peakHold
+            peakBox.text = if (pk <= -89f) "PICO\n—" else String.format("PICO\n%.1f", pk)
+            peakBox.setTextColor(if (pk <= -89f) cMuted else MeterStyle.color(pk))
+            val left = -0.2f - pk
+            margin.text = if (pk <= -89f) "" else if (left <= 0f) "¡Está saturando!" else String.format("Le faltan %.1f dB para saturar", left)
+            margin.setTextColor(if (left <= 3f) Color.parseColor("#FF6A3C") else cGreen)
+        }
+        faderWinRefresh?.invoke()
+        val w = (host.width * (if (isTablet) 0.66f else 0.86f)).toInt().coerceAtLeast(px(320))
+        host.addView(card, FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        faderWin = card
+        mixer.selectedForWin = s
+        mixer.invalidate()
+    }
+
+    // ---------------------------------------------------------------- Editar canales
+    fun openChannelEditor(s: Strip? = null) {
+        editSel.clear(); s?.let { editSel.add(it.id) }
+        editMulti = false
+        editLayer.visibility = View.VISIBLE
+        buildEditor()
+    }
+
+    private fun closeEditor() {
+        currentFocus?.clearFocus()
+        editLayer.visibility = View.GONE; editLayer.removeAllViews(); mixer.invalidate()
+    }
+
+    private fun selStrips(): List<Strip> = Mix.strips.filter { it.id in editSel }
+
+    private fun applyConsoleColor(list: List<Strip>, idx: Int) {
+        for (s in list) {
+            s.appColor = -1; s.color = idx
+            prefs.edit().remove("col_${s.id}").apply()
+            sendI("${s.base}/config/color", idx)
+        }
+        mixer.invalidate(); buildEditor()
+    }
+
+    private fun applyAppColor(list: List<Strip>, idx: Int) {
+        for (s in list) { s.appColor = idx; prefs.edit().putInt("col_${s.id}", idx).apply() }
+        mixer.invalidate(); buildEditor()
+    }
+
+    private fun applyIcon(list: List<Strip>, key: String) {
+        for (s in list) { s.icon = key; prefs.edit().putString("icon_${s.id}", key).apply() }
+        mixer.invalidate(); buildEditor()
+    }
+
+    private fun colorSwatch(col: Int, inverted: Boolean, selected: Boolean, onClick: () -> Unit): View = View(this).apply {
+        background = GradientDrawable().apply {
+            cornerRadius = 10 * dp
+            if (inverted) { setColor(0xFF15181E.toInt()); setStroke(px(4), col) } else setColor(col)
+            if (selected) setStroke(px(3), Color.WHITE)
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun buildEditor() {
+        editLayer.removeAllViews()
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(8), px(6), px(8), px(6)) }
+        editLayer.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val bar = row()
+        bar.addView(chip("✕") { closeEditor() })
+        bar.addView(label("EDITAR CANALES", 21f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD); setPadding(px(12), 0, px(10), 0) })
+        bar.addView(label(if (editMulti) "toca los canales que quieras cambiar juntos" else "toca un canal para elegirlo", 13f, 0xFF8C94A6.toInt()),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(chip(if (editMulti) "☑ Seleccionando" else "☐ Seleccionar", if (editMulti) 0xFF214A34.toInt() else cBtn) {
+            editMulti = !editMulti
+            if (!editMulti && editSel.size > 1) { val f = editSel.first(); editSel.clear(); editSel.add(f) }
+            buildEditor()
+        })
+        bar.addView(chip("✓ Listo", cGreen, Color.BLACK) { closeEditor() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(6) })
+        root.addView(bar)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(4), px(8), px(30)) }
+        val lsv = ScrollView(this).apply { addView(list) }
+        body.addView(lsv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.55f))
+        for (s in Mix.strips) {
+            val sel = s.id in editSel
+            val r = row().apply {
+                setPadding(px(10), px(6), px(10), px(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = 12 * dp; setColor(if (sel) 0xFF1C2B26.toInt() else 0xFF1A1E26.toInt())
+                    setStroke(px(if (sel) 2 else 1), if (sel) cGreen else 0xFF2C3240.toInt())
+                }
+                setOnClickListener {
+                    if (editMulti) { if (!editSel.remove(s.id)) editSel.add(s.id) } else { editSel.clear(); editSel.add(s.id) }
+                    buildEditor()
+                }
+            }
+            if (editMulti) r.addView(label(if (sel) "☑" else "☐", 20f, if (sel) cGreen else cMuted))
+            r.addView(label(s.shortLabel, 15f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) }, LinearLayout.LayoutParams(px(88), ViewGroup.LayoutParams.WRAP_CONTENT))
+            val col = Mix.stripColor(s)
+            val hasCol = s.appColor >= 0 || s.color % 8 != 0 || s.kind == Kind.FXR
+            val csq = TextView(this).apply {
+                text = if (hasCol) "" else "+"; textSize = 20f; gravity = Gravity.CENTER; setTextColor(cMuted)
+                background = GradientDrawable().apply { cornerRadius = 10 * dp; setColor(if (hasCol) col else 0xFF2A303C.toInt()); setStroke(px(1), 0x50FFFFFF) }
+                setOnClickListener { editSel.clear(); editSel.add(s.id); editMulti = false; buildEditor() }
+            }
+            r.addView(csq, LinearLayout.LayoutParams(px(64), px(46)).apply { setMargins(px(4), 0, px(8), 0) })
+            val isq = IconCell(this, s.icon, "").apply {
+                bgColor = if (hasCol) col else 0xFF2A303C.toInt()
+                setOnClickListener { editSel.clear(); editSel.add(s.id); editMulti = false; pickIcon(s) }
+            }
+            r.addView(isq, LinearLayout.LayoutParams(px(64), px(46)).apply { setMargins(0, 0, px(10), 0) })
+            val et = EditText(this).apply {
+                setText(s.name); hint = "${s.shortLabel} (sin nombre)"; setSingleLine(); setTextColor(Color.WHITE); setHintTextColor(0xFF6E7586.toInt())
+                textSize = 16f
+                background = GradientDrawable().apply { cornerRadius = 8 * dp; setColor(0xFF10131A.toInt()); setStroke(px(1), 0xFF343A48.toInt()) }
+                setPadding(px(12), px(8), px(12), px(8))
+                imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                fun commit() {
+                    val n = text.toString().trim().take(12)
+                    if (n != s.name) { s.name = n; sendS("${s.base}/config/name", n); mixer.invalidate() }
+                }
+                setOnFocusChangeListener { _, has -> if (!has) commit() }
+                setOnEditorActionListener { v, _, _ -> commit(); v.clearFocus(); true }
+            }
+            r.addView(et, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            list.addView(r, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, px(3), 0, px(3)) })
+        }
+        // Panel derecho
+        val side = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(px(14), px(10), px(14), px(20))
+            background = GradientDrawable().apply { cornerRadius = 16 * dp; setColor(0xFF161A21.toInt()); setStroke(px(1), 0xFF2C3240.toInt()) }
+        }
+        body.addView(ScrollView(this).apply { addView(side) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { topMargin = px(4) })
+        val sl = selStrips()
+        side.addView(label(when (sl.size) { 0 -> "Elige un canal"; 1 -> sl[0].display; else -> "${sl.size} canales seleccionados" }, 18f, cGreen).apply { setTypeface(null, Typeface.BOLD) })
+        if (sl.isEmpty()) return
+        side.addView(label("COLORES DE LA CONSOLA  (se ven igual en Mixing Station)", 11f, cMuted))
+        for (inv in listOf(false, true)) {
+            val rr = row()
+            for (i in 0..7) {
+                val idx = i + if (inv) 8 else 0
+                val selc = sl.size == 1 && sl[0].appColor < 0 && sl[0].color == idx
+                rr.addView(colorSwatch(if (i == 0) 0xFF5A6070.toInt() else Mix.xrColor(i), inv, selc) { applyConsoleColor(sl, idx) },
+                    LinearLayout.LayoutParams(0, px(40), 1f).apply { setMargins(px(3), px(3), px(3), px(3)) })
+            }
+            side.addView(rr)
+        }
+        side.addView(label("normal arriba · invertido abajo", 11f, 0xFF6E7586.toInt()))
+        side.addView(label("COLORES DE LA APP  (solo aquí; la consola se queda con el suyo)", 11f, cMuted))
+        for (r0 in 0..1) {
+            val rr = row()
+            for (i in 0..7) {
+                val idx = r0 * 8 + i
+                val selc = sl.size == 1 && sl[0].appColor == idx
+                rr.addView(colorSwatch(Mix.PALETTE[idx], false, selc) { applyAppColor(sl, idx) },
+                    LinearLayout.LayoutParams(0, px(40), 1f).apply { setMargins(px(3), px(3), px(3), px(3)) })
+            }
+            side.addView(rr)
+        }
+        side.addView(label("DIBUJO  (solo en la app, nunca se manda a la consola)", 11f, cMuted))
+        val quick = listOf("mic", "acordeon", "bajosexto", "tuba", "bombo", "tarola", "guitarra", "teclado")
+        for (r0 in 0..1) {
+            val rr = row()
+            for (i in 0..3) {
+                val k = quick[r0 * 4 + i]
+                val cell = IconCell(this, k, "")
+                cell.selectedCell = sl.size == 1 && sl[0].icon == k
+                cell.setOnClickListener { applyIcon(sl, k) }
+                rr.addView(cell, LinearLayout.LayoutParams(0, px(64), 1f).apply { setMargins(px(3), px(3), px(3), px(3)) })
+            }
+            side.addView(rr)
+        }
+        side.addView(chip("Ver todos los dibujos…") { if (sl.size == 1) pickIcon(sl[0]) else pickIconMulti(sl) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(46)).apply { topMargin = px(6) })
+        side.addView(chip("Quitar color y dibujo de la app", 0xFF3C1E22.toInt(), 0xFFFFB0B0.toInt()) {
+            for (s in sl) { s.icon = Mix.defaultIcon(s); s.appColor = -1; prefs.edit().remove("icon_${s.id}").remove("col_${s.id}").apply() }
+            mixer.invalidate(); buildEditor()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(46)).apply { topMargin = px(6) })
+    }
+
+    private fun pickIconMulti(list: List<Strip>) {
+        val sv = ScrollView(this)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(10), px(6), px(10), px(6)) }
+        sv.addView(box)
+        var dialog: AlertDialog? = null
+        for ((title, items) in Icons.groups) {
+            box.addView(label(title, 13f, cGreen))
+            var rr: LinearLayout? = null
+            for ((k, item) in items.withIndex()) {
+                if (k % 4 == 0) { rr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }; box.addView(rr) }
+                val cell = IconCell(this, item.key, item.name)
+                cell.setOnClickListener { applyIcon(list, item.key); dialog?.dismiss() }
+                rr?.addView(cell, LinearLayout.LayoutParams(0, px(84), 1f).apply { setMargins(px(2), px(2), px(2), px(2)) })
+            }
+            val left = 4 - items.size % 4
+            if (left in 1..3) for (k in 0 until left) rr?.addView(View(this), LinearLayout.LayoutParams(0, px(84), 1f))
+        }
+        dialog = dlg().setTitle("Dibujo para ${list.size} canales").setView(sv).setNegativeButton("Cancelar", null).show()
+    }
+
     fun stripStyleMenu(s: Strip) {
         dlg().setTitle(s.display)
             .setItems(arrayOf("🎨 Color del canal", "🎸 Instrumento (dibujo)", "✏️ Nombre", "↺ Quitar color y dibujo")) { _, which ->
@@ -821,6 +1146,7 @@ class MainActivity : Activity() {
                     s.icon = item.key
                     prefs.edit().putString("icon_${s.id}", item.key).apply()
                     mixer.invalidate()
+                    if (editLayer.visibility == View.VISIBLE) buildEditor()
                     dialog?.dismiss()
                 }
                 rr?.addView(cell, LinearLayout.LayoutParams(0, px(84), 1f).apply { setMargins(px(2), px(2), px(2), px(2)) })
@@ -924,6 +1250,7 @@ class MainActivity : Activity() {
                 mixer.invalidate()
                 for (f in ovMeters) f()
                 rackUi.tick()
+                faderWinTick?.invoke()
             }
             "/meters/4" -> {
                 engine.onRta(Mix.rta, System.currentTimeMillis())
@@ -951,6 +1278,13 @@ class MainActivity : Activity() {
             if (panelKind != 0) refreshPanel(false)
             refreshOverview()
             rackUi.onChanged()
+            routingUi.refresh()
+            if (Mix.colorCleared.isNotEmpty()) {
+                val e = prefs.edit(); for (id in Mix.colorCleared) e.remove("col_$id"); e.apply()
+                Mix.colorCleared.clear()
+                if (editLayer.visibility == View.VISIBLE) buildEditor()
+            }
+            faderWin?.let { if (it.isAttachedToWindow) faderWinRefresh?.invoke() }
         }, 120)
     }
 
@@ -1090,129 +1424,176 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- Ajustes y respaldo
 
+    private fun closeSettings() {
+        settingsLayer.visibility = View.GONE
+        settingsLayer.removeAllViews()
+        mixer.invalidate()
+    }
+
     private fun showSettings() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(18), px(8), px(18), px(8)) }
-        box.addView(label("VERSIÓN", 13f, cGreen))
-        val vr = row()
-        vr.addView(label("Mix MC build ${Updater.currentBuild(this)}", 14f, Color.WHITE))
-        vr.addView(chip("Buscar actualización") { checkUpdate(false) })
-        box.addView(vr)
-        box.addView(label("FUENTE DEL RTA (para el caza-feedback)", 13f, cGreen))
-        box.addView(label("Número que usa la consola para CH 1. Después: CH 2 = +1 … MON 1 = +26, LR = +36."))
-        val offEdit = EditText(this).apply {
-            setText(engine.rtaOffset.toString())
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
-        }
-        box.addView(offEdit)
-        box.addView(label("Dirección OSC de la fuente del RTA:"))
-        val addrEdit = EditText(this).apply { setText(engine.rtaAddr); setSingleLine() }
-        box.addView(addrEdit)
-        val tr = row()
-        tr.addView(chip("Probar → CH 1") {
-            engine.rtaAddr = addrEdit.text.toString().trim()
-            engine.testSource(offEdit.text.toString().toIntOrNull() ?: 0)
-            toast("Revisa en X AIR que el RTA muestre el CH 1")
-        })
-        tr.addView(chip("Probar → LR") {
-            engine.rtaAddr = addrEdit.text.toString().trim()
-            engine.testSource((offEdit.text.toString().toIntOrNull() ?: 0) + 36)
-            toast("Revisa en X AIR que el RTA muestre el LR")
-        })
-        box.addView(tr)
+        settingsLayer.visibility = View.VISIBLE
+        buildSettings()
+    }
 
-        box.addView(label("PEAK HOLD", 13f, cGreen))
-        box.addView(label("Cuánto tiempo se queda marcado el pico de cada medidor."))
-        val phOpts = intArrayOf(2, 4, 7, 10, 0)
-        val phRow = row()
-        val phChips = ArrayList<TextView>()
-        fun paintPh() {
-            val cur = (Mix.peakHoldMs / 1000).toInt()
-            for ((i, c) in phChips.withIndex()) setChip(c, if (phOpts[i] == cur) cGreen else cBtn, if (phOpts[i] == cur) Color.BLACK else Color.WHITE)
+    private fun setCard(parent: LinearLayout, title: String, sub: String): LinearLayout {
+        val c = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(16), px(12), px(16), px(14))
+            background = GradientDrawable().apply { cornerRadius = 16 * dp; setColor(0xFF1E222C.toInt()); setStroke(px(1), 0xFF303644.toInt()) }
         }
-        for (o in phOpts) {
-            val c = chip(if (o == 0) "∞" else "$o s") {
-                Mix.peakHoldMs = o * 1000L
-                prefs.edit().putInt("peakHoldS", o).apply()
-                paintPh()
+        c.addView(label(title, 18f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+        if (sub.isNotEmpty()) c.addView(label(sub, 13f, 0xFF969EB0.toInt()))
+        parent.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, px(6), 0, px(8)) })
+        return c
+    }
+
+    private fun segRow(parent: LinearLayout, names: List<String>, isSel: (Int) -> Boolean, onPick: (Int) -> Unit): List<TextView> {
+        val r = row()
+        val chips = ArrayList<TextView>()
+        fun paint() { for ((i, c) in chips.withIndex()) setChip(c, if (isSel(i)) cGreen else cBtn, if (isSel(i)) Color.BLACK else Color.WHITE) }
+        for ((i, n) in names.withIndex()) {
+            val c = chip(n) { onPick(i); paint() }
+            chips.add(c)
+            r.addView(c, LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(3), px(6), px(3), px(4)) })
+        }
+        paint(); parent.addView(r)
+        return chips
+    }
+
+    private fun switchRow(parent: LinearLayout, text: String, get: () -> Boolean, set: (Boolean) -> Unit) {
+        val r = row()
+        val lbl = label(text, 16f, Color.WHITE)
+        r.addView(lbl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val sw = TextView(this).apply { textSize = 15f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER }
+        fun paint() {
+            val on = get()
+            sw.text = if (on) "ACTIVADO   ●" else "●   APAGADO"
+            sw.setTextColor(if (on) Color.BLACK else Color.WHITE)
+            sw.background = GradientDrawable().apply { cornerRadius = 24 * dp; setColor(if (on) cGreen else 0xFF3A4150.toInt()) }
+        }
+        sw.setOnClickListener { set(!get()); paint() }
+        paint()
+        r.addView(sw, LinearLayout.LayoutParams(px(150), px(46)))
+        parent.addView(r)
+    }
+
+    private fun buildSettings() {
+        settingsLayer.removeAllViews()
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(8), px(6), px(8), px(6)) }
+        settingsLayer.addView(root, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val bar = row()
+        bar.addView(chip("✕") { closeSettings() })
+        bar.addView(label("AJUSTES", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD); setPadding(px(12), 0, 0, 0) },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(label("los cambios se guardan solos", 13f, 0xFF8C94A6.toInt()))
+        root.addView(bar)
+        val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        val nav = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(ScrollView(this).apply { addView(nav) }, LinearLayout.LayoutParams(px(if (isTablet) 250 else 190), ViewGroup.LayoutParams.MATCH_PARENT))
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(12), 0, px(6), px(30)) }
+        val csv = ScrollView(this).apply { addView(content) }
+        body.addView(csv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        val tabs = listOf("📱  Pantalla", "📊  Medidores", "🎚  Ganancia", "🎯  Caza-feedback", "💾  Respaldo", "⬆  Actualización")
+        for ((i, n) in tabs.withIndex()) {
+            val sel = i == settingsTab
+            nav.addView(TextView(this).apply {
+                text = n; textSize = 16f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE)
+                setPadding(px(14), px(16), px(10), px(16))
+                background = GradientDrawable().apply {
+                    cornerRadius = 14 * dp; setColor(if (sel) 0xFF214A34.toInt() else 0xFF1A1E26.toInt())
+                    setStroke(px(if (sel) 3 else 1), if (sel) cGreen else 0xFF2C3240.toInt())
+                }
+                setOnClickListener { settingsTab = i; buildSettings() }
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(px(2), px(4), px(4), px(4)) })
+        }
+        when (settingsTab) {
+            0 -> {
+                content.addView(label("Pantalla", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+                val c1 = setCard(content, "Tamaño de íconos", "Dibujo y nombre en la cabecera de cada canal. Se guarda aparte en celular y tablet.")
+                val prev = StripPreview(this)
+                val opts = floatArrayOf(0.8f, 1f, 1.5f, 2f)
+                segRow(c1, listOf("Chico", "Normal", "Grande", "Extra grande"), { abs(opts[it] - Mix.iconScale) < 0.01f }) {
+                    Mix.iconScale = opts[it]
+                    prefs.edit().putFloat(if (isTablet) "iconScale_t" else "iconScale_p", opts[it]).apply()
+                    prev.requestLayout(); prev.invalidate(); mixer.invalidate()
+                }
+                c1.addView(label("Vista previa en vivo:", 12f, 0xFF969EB0.toInt()))
+                c1.addView(prev)
+                val c2 = setCard(content, "Color al abrir un canal", "Tiñe el fondo y los acentos con el color del canal.")
+                val tints = floatArrayOf(0.11f, 0.2f, 0f)
+                segRow(c2, listOf("Tenue", "Medio", "Apagado"), { abs(tints[it] - Mix.ovTint) < 0.01f }) {
+                    Mix.ovTint = tints[it]; prefs.edit().putFloat("ovTint", tints[it]).apply()
+                }
+                val c3 = setCard(content, "Bloquear deslizar canales", "Evita mover la vista por accidente durante el evento (cambias con las pestañas).")
+                switchRow(c3, "Bloqueo", { mixer.scrollLock }) { mixer.scrollLock = it; prefs.edit().putBoolean("scrollLock", it).apply() }
+                val c4 = setCard(content, "Fader fino", "Qué tan lento se mueven los faders con el botón Fino. Prueba el fader de muestra.")
+                val ff = floatArrayOf(2f, 4f, 8f)
+                segRow(c4, listOf("2×", "4×", "8×"), { abs(ff[it] - Mix.fineFactor) < 0.01f }) {
+                    Mix.fineFactor = ff[it]; prefs.edit().putFloat("fineFactor", ff[it]).apply()
+                }
+                c4.addView(FineTestFader(this), LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL })
+                val c5 = setCard(content, "Ancho de canales", "Regresa el ancho de los canales al de fábrica.")
+                c5.addView(chip("Reiniciar ancho de canales") {
+                    prefs.edit().remove(if (isTablet) "stripW_t" else "stripW_p").apply()
+                    val count = if (isTablet) 17f else 8.5f
+                    mixer.stripW = ((mixer.width - 92 * dp) / count).coerceIn(40 * dp, 170 * dp)
+                    mixer.clampScroll(); mixer.invalidate(); toast("Listo")
+                })
             }
-            phChips.add(c); phRow.addView(c)
-        }
-        paintPh()
-        box.addView(phRow)
-
-        box.addView(label("TAMAÑO DE ÍCONOS", 13f, cGreen))
-        box.addView(label("Tamaño de los dibujos en la cabecera de cada canal y del master. Se guarda aparte en celular y tablet."))
-        val isOpts = floatArrayOf(0.8f, 1f, 1.5f, 2f)
-        val isNames = arrayOf("Chico", "Normal", "Grande", "Extra grande")
-        val isRow = row()
-        val isChips = ArrayList<TextView>()
-        fun paintIs() {
-            for ((i, c) in isChips.withIndex()) {
-                val on = kotlin.math.abs(isOpts[i] - Mix.iconScale) < 0.01f
-                setChip(c, if (on) cGreen else cBtn, if (on) Color.BLACK else Color.WHITE)
+            1 -> {
+                content.addView(label("Medidores", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+                val c1 = setCard(content, "Peak hold", "Cuánto tiempo se queda marcado el pico de cada medidor. Mira el medidor de muestra.")
+                val ph = intArrayOf(2, 4, 7, 10, 0)
+                segRow(c1, ph.map { if (it == 0) "∞" else "$it s" }, { (Mix.peakHoldMs / 1000).toInt() == ph[it] }) {
+                    Mix.peakHoldMs = ph[it] * 1000L; prefs.edit().putInt("peakHoldS", ph[it]).apply()
+                }
+                c1.addView(PeakPreview(this))
+                val c2 = setCard(content, "Colores de los medidores", "")
+                c2.addView(label("Azul  bajo -40 dB\nVerde  -40 a -18\nVerde brillante  -18 a -12 (ideal)\nAmarillo  -12 a -3\nNaranja  -3 a 0\nRojo fosforescente  saturación", 14f, Color.WHITE))
+            }
+            2 -> {
+                content.addView(label("Ganancia", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+                val c1 = setCard(content, "Zona ideal en modo GAIN", "Arrastra las manijas: ahí quieres los picos de entrada al ajustar la ganancia.")
+                c1.addView(ZoneBar(this) { lo, hi -> prefs.edit().putFloat("zoneLo", lo).putFloat("zoneHi", hi).apply(); mixer.invalidate() })
+            }
+            3 -> {
+                content.addView(label("Caza-feedback", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+                val c1 = setCard(content, "Fuente del RTA", "Número que usa la consola para CH 1. Después: CH 2 = +1 … MON 1 = +26, LR = +36.")
+                val offEdit = EditText(this).apply {
+                    setText(engine.rtaOffset.toString()); setTextColor(Color.WHITE)
+                    inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+                }
+                c1.addView(offEdit)
+                c1.addView(label("Dirección OSC de la fuente del RTA:", 13f, 0xFF969EB0.toInt()))
+                val addrEdit = EditText(this).apply { setText(engine.rtaAddr); setSingleLine(); setTextColor(Color.WHITE) }
+                c1.addView(addrEdit)
+                fun saveRta() {
+                    engine.rtaOffset = offEdit.text.toString().toIntOrNull() ?: 0
+                    engine.rtaAddr = addrEdit.text.toString().trim().ifBlank { "/-stat/rtasource" }
+                    prefs.edit().putInt("rtaOffset", engine.rtaOffset).putString("rtaAddr", engine.rtaAddr).apply()
+                    engine.applyConfig()
+                }
+                val tr = row()
+                tr.addView(chip("Guardar") { saveRta(); toast("Guardado") })
+                tr.addView(chip("Probar → CH 1") { saveRta(); engine.testSource(engine.rtaOffset); toast("Revisa en X AIR que el RTA muestre el CH 1") })
+                tr.addView(chip("Probar → LR") { saveRta(); engine.testSource(engine.rtaOffset + 36); toast("Revisa en X AIR que el RTA muestre el LR") })
+                c1.addView(tr)
+            }
+            4 -> {
+                content.addView(label("Respaldo", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+                val c1 = setCard(content, "Respaldo de la consola", "Guarda todos los parámetros que la app leyó de la consola (no incluye phantom). Al conectar se guarda uno automático.")
+                val br = row()
+                br.addView(chip("💾  Guardar respaldo") { saveBackup("respaldo.txt", false) })
+                br.addView(chip("↺  Restaurar…") { restoreMenu() })
+                c1.addView(br)
+            }
+            else -> {
+                content.addView(label("Actualización", 22f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+                val c1 = setCard(content, "Mix MC build ${Updater.currentBuild(this)}", "La app busca versiones nuevas sola al abrir. También puedes buscar ahora.")
+                c1.addView(chip("⬆  Buscar actualización", cGreen, Color.BLACK) { checkUpdate(false) })
             }
         }
-        for ((i, o) in isOpts.withIndex()) {
-            val c = chip(isNames[i]) {
-                Mix.iconScale = o
-                prefs.edit().putFloat(if (isTablet) "iconScale_t" else "iconScale_p", o).apply()
-                paintIs(); mixer.invalidate()
-            }
-            isChips.add(c); isRow.addView(c)
-        }
-        paintIs()
-        box.addView(isRow)
-
-        box.addView(label("MODO GAIN · ZONA IDEAL", 13f, cGreen))
-        box.addView(label("Rango en dB donde quieres los picos de entrada al ajustar la ganancia."))
-        val zr = row()
-        val zLo = EditText(this).apply { setText(Mix.zoneLo.toInt().toString()); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED }
-        val zHi = EditText(this).apply { setText(Mix.zoneHi.toInt().toString()); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED }
-        zr.addView(label("De", 14f, Color.WHITE)); zr.addView(zLo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        zr.addView(label("a", 14f, Color.WHITE)); zr.addView(zHi, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        zr.addView(label("dB", 14f, Color.WHITE))
-        box.addView(zr)
-
-        box.addView(label("MEZCLA", 13f, cGreen))
-        val chk = CheckBox(this).apply {
-            text = "Bloquear deslizamiento de la tira (solo pestañas)"
-            isChecked = mixer.scrollLock
-            setTextColor(Color.WHITE)
-        }
-        box.addView(chk)
-        box.addView(chip("Reiniciar ancho de canales") {
-            prefs.edit().remove(if (isTablet) "stripW_t" else "stripW_p").apply()
-            val count = if (isTablet) 17f else 8.5f
-            mixer.stripW = ((mixer.width - 92 * dp) / count).coerceIn(40 * dp, 170 * dp)
-            mixer.clampScroll(); mixer.invalidate()
-        })
-
-        box.addView(label("RESPALDO", 13f, cGreen))
-        box.addView(label("Guarda todos los parámetros que la app leyó de la consola (no incluye phantom)."))
-        val br = row()
-        br.addView(chip("Guardar respaldo") { saveBackup("respaldo.txt", false) })
-        br.addView(chip("Restaurar…") { restoreMenu() })
-        box.addView(br)
-
-        val sv = ScrollView(this); sv.addView(box)
-        dlg().setTitle("Ajustes").setView(sv)
-            .setPositiveButton("Guardar") { _, _ ->
-                engine.rtaOffset = offEdit.text.toString().toIntOrNull() ?: 0
-                engine.rtaAddr = addrEdit.text.toString().trim().ifBlank { "/-stat/rtasource" }
-                mixer.scrollLock = chk.isChecked
-                val lo = (zLo.text.toString().toFloatOrNull() ?: -18f).coerceIn(-60f, 0f)
-                val hi = (zHi.text.toString().toFloatOrNull() ?: -12f).coerceIn(-60f, 0f)
-                Mix.zoneLo = minOf(lo, hi); Mix.zoneHi = maxOf(lo, hi)
-                prefs.edit().putFloat("zoneLo", Mix.zoneLo).putFloat("zoneHi", Mix.zoneHi).apply()
-                prefs.edit()
-                    .putInt("rtaOffset", engine.rtaOffset)
-                    .putString("rtaAddr", engine.rtaAddr)
-                    .putBoolean("scrollLock", mixer.scrollLock)
-                    .apply()
-                engine.applyConfig()
-            }
-            .setNegativeButton("Cancelar", null)
-            .show()
     }
 
     // ---- Escenas (guardadas en la app)
@@ -2011,13 +2392,13 @@ class MainActivity : Activity() {
 
     private fun addKnob(
         row: LinearLayout, name: String, get: () -> Float, set: (Float) -> Unit, fmt: (Float) -> String,
-        steps: Int = 0, maxStep: Float = 0.03f
+        steps: Int = 0, maxStep: Float = 0.03f, def: Float? = null
     ): KnobView {
         val k = KnobView(this)
         k.label = name; k.format = fmt; k.steps = steps; k.maxStep = maxStep
         k.accent = ovAcc
         k.onChange = { v -> set(v) }
-        k.onDoubleTap = { showValueBar(name, get, set, fmt, steps, maxStep) }
+        k.onDoubleTap = { showValueBar(name, get, set, fmt, steps, maxStep, def ?: knobDefault(name)) }
         row.addView(k, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         ovFast.add { if (!k.dragging) { k.value = get(); k.invalidate() } }
         return k
@@ -2025,49 +2406,143 @@ class MainActivity : Activity() {
 
     private var valueBar: View? = null
 
+    private var valueBarTick: (() -> Unit)? = null
+
     private fun closeValueBar() {
         valueBar?.let { overview.removeView(it) }
         valueBar = null
+        valueBarTick?.let { ovMeters.remove(it) }
+        valueBarTick = null
     }
 
-    /** Barra horizontal grande para ajustar un valor con precision (doble toque en una perilla). */
-    private fun showValueBar(name: String, get: () -> Float, set: (Float) -> Unit, fmt: (Float) -> String, steps: Int, maxStep: Float) {
+    /** Valores de fabrica conocidos por nombre de perilla (normalizados). */
+    private fun knobDefault(name: String): Float? = when (name) {
+        "Gain" -> if (ovTab == 4) 0.5f else Conv.gainF(0f)
+        "Trim (USB)" -> 0.5f
+        "Pan" -> 0.5f
+        "Mix" -> 1f
+        "Range" -> 1f
+        "Knee" -> 0.2f
+        else -> null
+    }
+
+    /** Primer numero de un texto (para calcular cuanto mueve cada paso). */
+    private fun firstNum(sv: String): Float? {
+        val m = Regex("-?\\d+(\\.\\d+)?").find(sv.replace(",", ".")) ?: return null
+        var v = m.value.toFloatOrNull() ?: return null
+        if (sv.contains("k") && !sv.contains("dB")) v *= 1000f
+        return v
+    }
+
+    /** Ventana flotante para ajustar un valor con precision (doble toque en una perilla). */
+    private fun showValueBar(name: String, get: () -> Float, set: (Float) -> Unit, fmt: (Float) -> String, steps: Int, maxStep: Float, def: Float? = null) {
         closeValueBar()
+        val s0 = ovStrip
+        val openVal = get()
         val scrim = FrameLayout(this).apply {
-            setBackgroundColor(0x66000000)
+            setBackgroundColor(0x99000000.toInt())
             isClickable = true
             setOnClickListener { closeValueBar() }
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(tint(0xFF1C2029.toInt(), ovAcc, ovMix), 14)
-            setPadding(px(14), px(10), px(14), px(12))
-            elevation = 20 * dp
+            background = GradientDrawable().apply { cornerRadius = 22 * dp; setColor(tint(0xFF181C24.toInt(), ovAcc, ovMix)); setStroke(px(2), 0xFF384050.toInt()) }
+            setPadding(px(18), px(12), px(18), px(14))
+            elevation = 24 * dp
             isClickable = true
         }
-        val title = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD) }
         val head = row()
-        head.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(chip("✓ Listo", ovAcc, onAcc()) { closeValueBar() })
+        val tcol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tcol.addView(label("${s0?.display ?: ""} · $name", 19f, Color.WHITE).apply { setTypeface(null, Typeface.BOLD) })
+        head.addView(tcol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val big = TextView(this).apply { textSize = 30f; setTypeface(null, Typeface.BOLD); setTextColor(ovAcc); gravity = Gravity.CENTER }
+        head.addView(big, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
+        head.addView(chip("✕") { closeValueBar() })
         card.addView(head)
-        val st = if (steps > 0) 1f / steps else if (maxStep <= 0.02f) maxStep else 0.01f
-        val sl = HSlider(this)
-        sl.accent = ovAcc
-        sl.steps = steps
-        sl.value = get()
-        fun applyV(v: Float) {
-            set(v); title.text = "$name: ${fmt(v)}"; refreshOverview()
+        // Medidor horizontal del canal
+        val isGain = name == "Gain" && ovTab != 4
+        val meter = object : View(this) {
+            val mp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            override fun onDraw(c: android.graphics.Canvas) {
+                val st = s0 ?: return
+                val top = 16 * dp; val bot = height - 4 * dp
+                MeterStyle.drawHorizontal(c, mp, 0f, top, width.toFloat(), bot, st.meter, st.peakHold, dp)
+                mp.color = 0xFF969EB0.toInt(); mp.textSize = 11 * dp
+                c.drawText(if (isGain) "ENTRADA · zona ideal ${Mix.zoneLo.toInt()} a ${Mix.zoneHi.toInt()} dB" else "NIVEL DEL CANAL", 0f, 11 * dp, mp)
+                if (isGain) {
+                    val x0 = width * ((Mix.zoneLo + 60f) / 60f); val x1 = width * ((Mix.zoneHi + 60f) / 60f)
+                    mp.style = android.graphics.Paint.Style.STROKE; mp.strokeWidth = 2 * dp; mp.color = 0xFF3DDC84.toInt()
+                    c.drawRect(x0, top - 3 * dp, x1, bot + 2 * dp, mp); mp.style = android.graphics.Paint.Style.FILL
+                }
+            }
         }
+        card.addView(meter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(46)).apply { topMargin = px(6) })
+        val meterTick: () -> Unit = { meter.invalidate() }
+        ovMeters.add(meterTick)
+        valueBarTick = meterTick
+        // Barra grande
+        val sl = HSlider(this)
+        sl.accent = ovAcc; sl.steps = steps; sl.value = get()
+        fun applyV(v: Float) { set(v); big.text = fmt(v); refreshOverview() }
         sl.onChange = { v -> applyV(v) }
-        title.text = "$name: ${fmt(get())}"
-        val r = row()
-        r.addView(chip("  −  ") { sl.value = (sl.value - st).coerceIn(0f, 1f); sl.invalidate(); applyV(sl.value) })
-        r.addView(sl, LinearLayout.LayoutParams(0, px(56), 1f))
-        r.addView(chip("  +  ") { sl.value = (sl.value + st).coerceIn(0f, 1f); sl.invalidate(); applyV(sl.value) })
-        card.addView(r)
-        val w = if (overview.width > 0) (overview.width * 0.8f).toInt() else ViewGroup.LayoutParams.MATCH_PARENT
-        scrim.addView(card, FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-            .apply { bottomMargin = px(16) })
+        big.text = fmt(get())
+        card.addView(sl, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(64)).apply { topMargin = px(4) })
+        // Pasos finos con lo que mueve cada uno
+        val st = if (steps > 0) 1f / steps else if (maxStep <= 0.02f) maxStep else 0.005f
+        val mults = if (steps in 1..12) intArrayOf(-1, 1) else intArrayOf(-10, -3, -1, 1, 3, 10)
+        val sr = row()
+        for (m in mults) {
+            val cur = get(); val nv = (cur + m * st).coerceIn(0f, 1f)
+            val a = firstNum(fmt(cur)); val bb = firstNum(fmt(nv))
+            val lab = if (a != null && bb != null && abs(bb - a) > 0.0001f) {
+                val dlt = bb - a
+                if (abs(dlt) >= 10f) String.format("%+.0f", dlt) else String.format("%+.1f", dlt)
+            } else if (m < 0) "−" else "+"
+            val c = chip(lab) { sl.value = (sl.value + m * st).coerceIn(0f, 1f); sl.invalidate(); applyV(sl.value) }
+            sr.addView(c, LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(3), px(6), px(3), px(4)) })
+        }
+        card.addView(sr)
+        // Presets por tipo de perilla
+        val key = "vpreset_" + name.replace(" ", "_")
+        val pr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val prs = HorizontalScrollView(this).apply { addView(pr) }
+        fun loadPresets(): MutableList<Pair<String, Float>> =
+            (prefs.getString(key, "") ?: "").split("|").filter { it.contains("=") }
+                .mapNotNull { e -> val i = e.lastIndexOf("="); e.substring(i + 1).toFloatOrNull()?.let { e.substring(0, i) to it } }.toMutableList()
+        fun savePresets(l: List<Pair<String, Float>>) = prefs.edit().putString(key, l.joinToString("|") { "${it.first.replace("|", "/").replace("=", "-")}=${it.second}" }).apply()
+        fun fillPresets() {
+            pr.removeAllViews()
+            for ((n, v) in loadPresets()) {
+                val c = chip("$n  ${fmt(v)}") { sl.value = v; sl.invalidate(); applyV(v) }
+                c.setOnLongClickListener {
+                    dlg().setTitle("¿Borrar el preset \"$n\"?").setPositiveButton("Borrar") { _, _ ->
+                        savePresets(loadPresets().filter { it.first != n }); fillPresets()
+                    }.setNegativeButton("Cancelar", null).show(); true
+                }
+                pr.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(44)).apply { setMargins(px(3), px(4), px(3), px(4)) })
+            }
+            pr.addView(chip("+ Guardar actual", 0xFF1E3C6E.toInt()) {
+                val et = EditText(this).apply { setText(s0?.display ?: ""); setSingleLine(); hint = "Ej. Acordeón" }
+                dlg().setTitle("Nombre del preset (${fmt(get())})").setView(et).setPositiveButton("Guardar") { _, _ ->
+                    val n = et.text.toString().trim().ifBlank { fmt(get()) }
+                    val l = loadPresets().filter { it.first != n }.toMutableList(); l.add(n to get())
+                    savePresets(l); fillPresets()
+                }.setNegativeButton("Cancelar", null).show()
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, px(44)).apply { setMargins(px(3), px(4), px(3), px(4)) })
+        }
+        card.addView(label("PRESETS  (mantén presionado para borrar)", 11f, 0xFF969EB0.toInt()))
+        card.addView(prs)
+        fillPresets()
+        // Abajo: restablecer, deshacer, listo
+        val br = row()
+        if (def != null) br.addView(chip("↺ Restablecer") { sl.value = def; sl.invalidate(); applyV(def) }, LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(3), px(8), px(3), 0) })
+        br.addView(chip("↶ Deshacer") { sl.value = openVal; sl.invalidate(); applyV(openVal) }, LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(3), px(8), px(3), 0) })
+        br.addView(chip("✓ Listo", ovAcc, onAcc()) { closeValueBar() }, LinearLayout.LayoutParams(0, px(48), 1f).apply { setMargins(px(3), px(8), px(3), 0) })
+        card.addView(br)
+        val sw = if (overview.width > 0) overview.width else resources.displayMetrics.widthPixels
+        val w = (sw * (if (isTablet) 0.62f else 0.8f)).toInt()
+        val sv = ScrollView(this).apply { addView(card); isFillViewport = false }
+        scrim.addView(sv, FrameLayout.LayoutParams(w, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
         overview.addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         valueBar = scrim
     }
@@ -2115,6 +2590,7 @@ class MainActivity : Activity() {
                 dv.on = s.dynOn; dv.thrDb = Conv.dynThr(s.dynThr)
                 dv.ratio = Conv.RATIO_VALUES[s.dynRatio.coerceIn(0, 11)]
                 dv.kneeDb = 4f * 5f * cf("$b/dyn/knee")
+                dv.makeupDb = 24f * cf("$b/dyn/mgain")
             }
             hist?.thrDb = dv.thrDb
             dv.invalidate()
@@ -2130,6 +2606,26 @@ class MainActivity : Activity() {
                 hist.push(s.meter, gr)
             }
         }
+    }
+
+    /** Envolvente arrastrable de attack/hold/release para gate ("gate") o compresor ("dyn"). */
+    private fun envFor(s: Strip, sec: String): EnvView {
+        val b = s.base
+        val ev = EnvView(this).apply {
+            accent = ovAcc
+            labels = { k, v -> when (k) { 0 -> msText(120f * v); 1 -> msText(holdMs(v)); else -> msText(relMs(v)) } }
+            onChange = { k, v ->
+                val key = when (k) { 0 -> "attack"; 1 -> "hold"; else -> "release" }
+                sendF("$b/$sec/$key", v)
+            }
+        }
+        ovFast.add {
+            if (!ev.isDragging) {
+                ev.attack = cf("$b/$sec/attack"); ev.hold = cf("$b/$sec/hold"); ev.release = cf("$b/$sec/release")
+                ev.invalidate()
+            }
+        }
+        return ev
     }
 
     private fun showTypeMenu(s: Strip, i: Int) {
@@ -2157,8 +2653,8 @@ class MainActivity : Activity() {
 
     private fun buildOverview(s: Strip) {
         overview.removeAllViews(); ovFast.clear(); ovMeters.clear(); ovEq = null; valueBar = null
-        ovAcc = Mix.stripColor(s); ovMix = 0.11f
-        overview.setBackgroundColor(tint(0xFF0F1115.toInt(), ovAcc, 0.09f))
+        ovAcc = Mix.stripColor(s); ovMix = Mix.ovTint
+        overview.setBackgroundColor(tint(0xFF0F1115.toInt(), ovAcc, Mix.ovTint * 0.8f))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(px(6), px(4), px(6), px(6))
@@ -2402,11 +2898,18 @@ class MainActivity : Activity() {
         val gg = DynView(this).apply {
             isGate = true; accent = ovAcc
             onThreshold = { db -> s.gateThr = Conv.gateThrF(db); sendF("$b/gate/thr", s.gateThr) }
+            onRange = { db -> s.gateRange = Conv.gateRangeF(db); sendF("$b/gate/range", s.gateRange) }
+            onReset = { k ->
+                if (k == 0) { s.gateThr = 0f; sendF("$b/gate/thr", 0f) }
+                if (k == 4) { s.gateRange = 1f; sendF("$b/gate/range", 1f) }
+                refreshOverview()
+            }
         }
         g.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val gh = HistoryView(this).apply { accent = ovAcc }
         g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
         bindDyn(s, gg, gh, true)
+        g.addView(envFor(s, "gate"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 62)).apply { topMargin = px(4) })
 
         val k = box(content, null, 1.3f)
         val r1 = krow(k)
@@ -2608,11 +3111,24 @@ class MainActivity : Activity() {
         val cg = DynView(this).apply {
             isGate = false; accent = ovAcc
             onThreshold = { db -> s.dynThr = Conv.dynThrF(db); sendF("$b/dyn/thr", s.dynThr) }
+            onRatio = { i -> s.dynRatio = i; sendI("$b/dyn/ratio", i) }
+            onKnee = { k -> sendF("$b/dyn/knee", (k / 20f).coerceIn(0f, 1f)) }
+            onMakeup = { g -> sendF("$b/dyn/mgain", (g / 24f).coerceIn(0f, 1f)) }
+            onReset = { k ->
+                when (k) {
+                    0 -> { s.dynThr = 1f; sendF("$b/dyn/thr", 1f) }
+                    1 -> { s.dynRatio = 3; sendI("$b/dyn/ratio", 3) }
+                    2 -> sendF("$b/dyn/knee", 0.2f)
+                    3 -> sendF("$b/dyn/mgain", 0f)
+                }
+                refreshOverview()
+            }
         }
         c.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val ch = HistoryView(this).apply { accent = ovAcc }
         c.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
         bindDyn(s, cg, ch, false)
+        c.addView(envFor(s, "dyn"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 62)).apply { topMargin = px(4) })
 
         val k = box(content, null, 1.35f)
         val r1 = krow(k)

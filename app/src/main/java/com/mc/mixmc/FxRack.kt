@@ -431,7 +431,10 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
 
     private class Ctl(val idx: Int, val kind: Int, val cx: Float, val cy: Float, val size: Float) // kind 0 grande,1 chica,2 interruptor,3 fader
     private val ctls = ArrayList<Ctl>()
+    private class Sec(val name: String, val r: RectF)
+    private val sections = ArrayList<Sec>()
     private var layoutW = -1
+    private var knobKind = 0
     private var side = 0 // para EQ dual: 0 = A, 1 = B
     private var sideRect = RectF()
 
@@ -475,6 +478,42 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
             for (k in 0 until per) ctls.add(Ctl(start + k, 3, 30 * d + fw * (k + 0.5f), top, h))
             return (top + h + 60 * d).toInt()
         }
+        val dualA = t.params.indices.filter { t.params[it].name.endsWith(" a") }
+        val dualB = t.params.indices.filter { t.params[it].name.endsWith(" b") }
+        sections.clear()
+        if (dualA.size >= 2 && dualB.size >= 2) {
+            val colW = (W - 60 * d) / 2
+            var maxY = y
+            for ((si, list) in listOf(dualA, dualB).withIndex()) {
+                val x0 = 20 * d + si * (colW + 20 * d)
+                val tg = list.filter { t.params[it].isToggle }
+                val kn = list.filter { !t.params[it].isToggle }
+                val cols = max(1, (colW / (118 * d)).toInt())
+                val rad = if (kn.size <= cols) 32 * d else 24 * d
+                val rowH = rad * 2 + 100 * d
+                var yy = y + 20 * d
+                // encabezado del lado con su interruptor
+                if (tg.isNotEmpty()) ctls.add(Ctl(tg[0], 2, x0 + colW - 90 * d, yy + 22 * d, 150 * d))
+                yy += 64 * d
+                val cw = colW / cols
+                for ((k, i) in kn.withIndex()) ctls.add(Ctl(i, if (rad > 28 * d) 0 else 1, x0 + cw * (k % cols + 0.5f), yy + 50 * d + (k / cols) * rowH + rad, rad))
+                yy += ((kn.size + cols - 1) / cols) * rowH
+                for ((k, i) in tg.drop(1).withIndex()) ctls.add(Ctl(i, 2, x0 + 75 * d + (k % 2) * 160 * d, yy + 24 * d + (k / 2) * 60 * d, 150 * d))
+                yy += ((tg.size - 1 + 1) / 2) * 60 * d
+                sections.add(Sec(if (si == 0) "LADO A" else "LADO B", RectF(x0, y + 10 * d, x0 + colW, yy + 10 * d)))
+                maxY = max(maxY, yy + 20 * d)
+            }
+            y = maxY
+            val common = t.params.indices.filter { it !in dualA && it !in dualB }
+            val ck = common.filter { !t.params[it].isToggle }; val ct = common.filter { t.params[it].isToggle }
+            val sr = 24 * d; val cell = 118 * d
+            val cols = max(1, ((W - 40 * d) / cell).toInt()); val cw = (W - 40 * d) / cols
+            for ((k, i) in ck.withIndex()) ctls.add(Ctl(i, 1, 20 * d + cw * (k % cols + 0.5f), y + 52 * d + (k / cols) * (sr * 2 + 100 * d) + sr, sr))
+            if (ck.isNotEmpty()) y += ((ck.size + cols - 1) / cols) * (sr * 2 + 100 * d)
+            for ((k, i) in ct.withIndex()) ctls.add(Ctl(i, 2, 95 * d + (k % 4) * 170 * d, y + 30 * d + (k / 4) * 60 * d, 150 * d))
+            if (ct.isNotEmpty()) y += ((ct.size + 3) / 4) * 60 * d
+            return (y + 40 * d).toInt()
+        }
         val big = bigPicks(t)
         val bigR = 44 * d
         if (big.isNotEmpty()) {
@@ -487,7 +526,7 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
         val toggles = t.params.indices.filter { t.params[it].isToggle }
         val small = t.params.indices.filter { it !in big && it !in toggles }
         val sr = 22 * d
-        val cell = 104 * d
+        val cell = 112 * d
         val cols = max(1, ((W - 40 * d) / cell).toInt())
         val cw = (W - 40 * d) / cols
         for ((k, i) in small.withIndex()) {
@@ -531,7 +570,11 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
         val t = type ?: return
         if (layoutW != width) { doLayout(width); layoutW = width }
         val st = FxFam.style(t.cat)
-        val base = st[0]; val txt = st[1]; val acc = st[2]; val cap = st[3]
+        val sk = FxSkins.get(t.id)
+        val base = sk?.base ?: st[0]; val txt0 = sk?.txt ?: st[1]; val acc = sk?.scr ?: st[2]; val cap = sk?.cap ?: st[3]
+        knobKind = sk?.knob ?: 0
+        val inner = sk?.inner ?: 0
+        val txt = if (inner != 0) 0xFFFFE6E6.toInt() else txt0
         val W = width.toFloat(); val H = height.toFloat()
         // cuerpo metalico
         r.set(4 * d, 4 * d, W - 4 * d, H - 4 * d)
@@ -547,10 +590,24 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
             p.color = 0xFF96989E.toInt(); c.drawCircle(sx, sy, 8 * d, p)
             p.color = 0xFF46464C.toInt(); p.strokeWidth = 2.5f * d; c.drawLine(sx - 5 * d, sy - 5 * d, sx + 5 * d, sy + 5 * d, p)
         }
+        // panel interior de color (como el Sound Maxer)
+        if (inner != 0) {
+            r.set(16 * d, 140 * d, W - 16 * d, H - 16 * d)
+            p.shader = LinearGradient(0f, r.top, 0f, r.bottom, lighten(inner, 0.12f), darken(inner, 0.25f), Shader.TileMode.CLAMP)
+            c.drawRoundRect(r, 16 * d, 16 * d, p); p.shader = null
+            p.color = 0x40FFFFFF; c.drawRect(r.left + 12 * d, r.top, r.right - 12 * d, r.top + 3 * d, p)
+        }
+        // secciones Lado A / Lado B
+        for (sc in sections) {
+            p.color = if (inner != 0) 0x22000000 else (if (FxFam.isLight(t.cat) || Color.red(base) + Color.green(base) > 300) 0x18000000 else 0x22FFFFFF)
+            c.drawRoundRect(sc.r, 14 * d, 14 * d, p)
+            tp.textAlign = Paint.Align.LEFT; tp.textSize = 20 * d; tp.color = if (inner != 0) 0xFFFFE882.toInt() else acc
+            c.drawText(sc.name, sc.r.left + 18 * d, sc.r.top + 38 * d, tp)
+        }
         // titulo
-        tp.textAlign = Paint.Align.LEFT; tp.color = txt; tp.textSize = 26 * d
+        tp.textAlign = Paint.Align.LEFT; tp.color = txt0; tp.textSize = 26 * d
         c.drawText(t.title.uppercase(), 44 * d, 52 * d, tp)
-        tp.textSize = 13 * d; tp.typeface = Typeface.DEFAULT; tp.color = (txt and 0x00FFFFFF) or 0xAA000000.toInt()
+        tp.textSize = 13 * d; tp.typeface = Typeface.DEFAULT; tp.color = (txt0 and 0x00FFFFFF) or 0xAA000000.toInt()
         c.drawText("FX ${slot + 1}  ·  ${FxFam.name(t.cat)}", 46 * d, 74 * d, tp); tp.typeface = Typeface.DEFAULT_BOLD
         // led
         p.color = acc; c.drawCircle(W - 48 * d, 44 * d, 7 * d, p)
@@ -677,17 +734,46 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
         p.color = acc; r.set(ct.cx - rad - 7 * d, ct.cy - rad - 7 * d, ct.cx + rad + 7 * d, ct.cy + rad + 7 * d)
         c.drawArc(r, 135f, 270f * norm.coerceIn(0f, 1f), false, p)
         p.style = Paint.Style.FILL; p.strokeCap = Paint.Cap.BUTT
-        p.color = 0x99000000.toInt(); c.drawCircle(ct.cx + 3 * d, ct.cy + 5 * d, rad, p)
-        p.shader = RadialGradient(ct.cx - rad * 0.3f, ct.cy - rad * 0.4f, rad * 1.4f, lighten(cap, 0.25f), darken(cap, 0.2f), Shader.TileMode.CLAMP)
-        c.drawCircle(ct.cx, ct.cy, rad, p); p.shader = null
-        p.color = lighten(cap, 0.12f); c.drawCircle(ct.cx, ct.cy, rad * 0.74f, p)
+        p.color = 0x55000000; c.drawCircle(ct.cx + 4 * d, ct.cy + 7 * d, rad * 1.04f, p)
+        p.color = 0x88000000.toInt(); c.drawCircle(ct.cx + 2 * d, ct.cy + 4 * d, rad, p)
+        val ptrCol: Int
+        when (knobKind) {
+            1 -> { // cromada
+                p.shader = RadialGradient(ct.cx - rad * 0.35f, ct.cy - rad * 0.45f, rad * 1.5f, 0xFFF4F4F8.toInt(), 0xFF6A6A72.toInt(), Shader.TileMode.CLAMP)
+                c.drawCircle(ct.cx, ct.cy, rad, p); p.shader = null
+                p.color = 0xFF55555C.toInt(); p.strokeWidth = 1.2f * d
+                for (i in 0 until 40) { val a = i * PI / 20; c.drawLine(ct.cx + cos(a).toFloat() * rad * 0.84f, ct.cy + sin(a).toFloat() * rad * 0.84f, ct.cx + cos(a).toFloat() * rad, ct.cy + sin(a).toFloat() * rad, p) }
+                p.shader = LinearGradient(0f, ct.cy - rad, 0f, ct.cy + rad, 0xFFE8E9EE.toInt(), 0xFFA9AAB2.toInt(), Shader.TileMode.CLAMP)
+                c.drawCircle(ct.cx, ct.cy, rad * 0.64f, p); p.shader = null
+                p.color = 0x88FFFFFF.toInt(); c.drawOval(ct.cx - rad * 0.5f, ct.cy - rad * 0.58f, ct.cx + rad * 0.2f, ct.cy - rad * 0.1f, p)
+                ptrCol = 0xFF1E1E1E.toInt()
+            }
+            2 -> { // crema
+                p.shader = RadialGradient(ct.cx - rad * 0.3f, ct.cy - rad * 0.4f, rad * 1.5f, 0xFFFFF8E6.toInt(), 0xFFB8AA8A.toInt(), Shader.TileMode.CLAMP)
+                c.drawCircle(ct.cx, ct.cy, rad, p); p.shader = null
+                p.color = 0xFF8C806A.toInt(); p.strokeWidth = 1.2f * d
+                for (i in 0 until 28) { val a = i * PI / 14; c.drawLine(ct.cx + cos(a).toFloat() * rad * 0.86f, ct.cy + sin(a).toFloat() * rad * 0.86f, ct.cx + cos(a).toFloat() * rad, ct.cy + sin(a).toFloat() * rad, p) }
+                p.color = 0xFFF2E8D2.toInt(); c.drawCircle(ct.cx, ct.cy, rad * 0.7f, p)
+                ptrCol = 0xFF222222.toInt()
+            }
+            else -> { // negra
+                p.shader = RadialGradient(ct.cx - rad * 0.3f, ct.cy - rad * 0.4f, rad * 1.4f, lighten(cap, 0.28f), darken(cap, 0.3f), Shader.TileMode.CLAMP)
+                c.drawCircle(ct.cx, ct.cy, rad, p); p.shader = null
+                p.color = darken(cap, 0.45f); p.strokeWidth = 1.2f * d
+                for (i in 0 until 28) { val a = i * PI / 14; c.drawLine(ct.cx + cos(a).toFloat() * rad * 0.86f, ct.cy + sin(a).toFloat() * rad * 0.86f, ct.cx + cos(a).toFloat() * rad, ct.cy + sin(a).toFloat() * rad, p) }
+                p.color = lighten(cap, 0.14f); c.drawCircle(ct.cx, ct.cy, rad * 0.72f, p)
+                p.color = 0x30FFFFFF; c.drawOval(ct.cx - rad * 0.52f, ct.cy - rad * 0.6f, ct.cx + rad * 0.2f, ct.cy - rad * 0.12f, p)
+                ptrCol = Color.WHITE
+            }
+        }
         val an = Math.toRadians(135.0 + 270.0 * norm.coerceIn(0f, 1f))
-        p.color = Color.WHITE; p.strokeWidth = (if (ct.kind == 0) 4.5f else 3f) * d; p.strokeCap = Paint.Cap.ROUND
+        p.color = ptrCol; p.strokeWidth = (if (ct.kind == 0) 4.5f else 3f) * d; p.strokeCap = Paint.Cap.ROUND
         c.drawLine(ct.cx + cos(an).toFloat() * rad * 0.18f, ct.cy + sin(an).toFloat() * rad * 0.18f, ct.cx + cos(an).toFloat() * rad * 0.72f, ct.cy + sin(an).toFloat() * rad * 0.72f, p)
         p.strokeCap = Paint.Cap.BUTT
         // nombre y ayuda
         tp.textAlign = Paint.Align.CENTER; tp.color = txt; tp.textSize = (if (ct.kind == 0) 17f else 12.5f) * d
-        c.drawText(FxHelp.label(prm.name), ct.cx, ct.cy - rad - (if (ct.kind == 0) 36f else 30f) * d, tp)
+        val nm = if (sections.isNotEmpty() && (prm.name.endsWith(" a") || prm.name.endsWith(" b"))) prm.name.dropLast(2) else prm.name
+        c.drawText(FxHelp.label(nm), ct.cx, ct.cy - rad - (if (ct.kind == 0) 36f else 30f) * d, tp)
         val hint = FxHelp.hint(prm.name)
         if (hint.isNotEmpty()) {
             tp.typeface = Typeface.DEFAULT; tp.textSize = (if (ct.kind == 0) 12f else 10f) * d; tp.color = (txt and 0x00FFFFFF) or 0xAA000000.toInt()
@@ -711,7 +797,8 @@ class FxPanelView(ctx: Context, private val slot: Int, private val onSet: (Int, 
         tp.textAlign = Paint.Align.CENTER; tp.textSize = 13 * d
         tp.color = if (on) Color.BLACK else txt
         val lab = prm.labels?.getOrNull(if (on) 1 else 0) ?: ""
-        c.drawText("${FxHelp.label(prm.name)}: $lab", r.centerX() + 8 * d, r.centerY() + 5 * d, tp)
+        val s = if (prm.name.startsWith("active")) (if (on) "ENCENDIDO" else "APAGADO") else "${FxHelp.label(prm.name)}: $lab"
+        c.drawText(s, r.centerX() + 8 * d, r.centerY() + 5 * d, tp)
     }
 
     private fun drawFader(c: Canvas, t: FxType, ct: Ctl, acc: Int, txt: Int) {

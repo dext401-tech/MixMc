@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -14,6 +15,8 @@ import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.ln
+import kotlin.math.roundToInt
 
 private val C_TRACK = 0xFF05070A.toInt()
 private val C_DIM = 0xFF8A93A6.toInt()
@@ -339,6 +342,13 @@ class DynView(ctx: Context) : View(ctx) {
     var compact = false
     var accent = Color.parseColor("#3DDC84")
     var onThreshold: ((Float) -> Unit)? = null
+    /** Compresor: makeup en dB y callbacks de los puntos que se arrastran en el dibujo. */
+    var makeupDb = 0f
+    var onRatio: ((Int) -> Unit)? = null
+    var onKnee: ((Float) -> Unit)? = null      // rodilla en dB (0-20)
+    var onMakeup: ((Float) -> Unit)? = null    // makeup en dB (0-24)
+    var onRange: ((Float) -> Unit)? = null     // gate: rango en dB (3-60)
+    var onReset: ((Int) -> Unit)? = null       // doble toque en un punto: 0 thr, 1 ratio, 2 knee, 3 makeup, 4 range
 
     private val minDb get() = if (isGate) -80f else -60f
     private val trail = FloatArray(28) { -120f }
@@ -415,7 +425,7 @@ class DynView(ctx: Context) : View(ctx) {
         var i = minDb
         var first = true
         while (i <= 0f) {
-            val o = out(i).coerceAtLeast(minDb)
+            val o = (out(i) + (if (isGate) 0f else makeupDb)).coerceIn(minDb, 0f)
             if (first) { path.moveTo(px(i), py(o)); first = false } else path.lineTo(px(i), py(o))
             i += 0.5f
         }
@@ -455,6 +465,30 @@ class DynView(ctx: Context) : View(ctx) {
             p.color = col
             c.drawCircle(cx, cy, 6 * d, p)
         }
+        // Puntos para arrastrar (estilo plugin)
+        if (!compact && onThreshold != null) {
+            for ((k, hp) in handles().withIndex()) {
+                if (hp == null) continue
+                val act = dragH == k
+                p.style = Paint.Style.FILL
+                p.color = (accent and 0x00FFFFFF) or (if (act) 0x88000000.toInt() else 0x44000000)
+                c.drawCircle(hp.x, hp.y, (if (act) 17f else 13f) * d, p)
+                p.color = Color.WHITE; c.drawCircle(hp.x, hp.y, 7 * d, p)
+                p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = accent; c.drawCircle(hp.x, hp.y, 7 * d, p)
+                p.style = Paint.Style.FILL
+                if (act || k != 0) {
+                    val lbl = handleLabel(k)
+                    t.textSize = 11 * d; t.textAlign = Paint.Align.CENTER
+                    val tw = t.measureText(lbl) + 14 * d
+                    var bx = hp.x; bx = bx.coerceIn(g.left + tw / 2, g.right - tw / 2)
+                    val by = if (hp.y - 34 * d < g.top) hp.y + 22 * d else hp.y - 34 * d
+                    r.set(bx - tw / 2, by, bx + tw / 2, by + 20 * d)
+                    p.color = 0xE60A0C10.toInt(); c.drawRoundRect(r, 7 * d, 7 * d, p)
+                    p.style = Paint.Style.STROKE; p.strokeWidth = 1.2f * d; p.color = accent; c.drawRoundRect(r, 7 * d, 7 * d, p); p.style = Paint.Style.FILL
+                    t.color = Color.WHITE; c.drawText(lbl, bx, by + 14 * d, t)
+                }
+            }
+        }
         // Medidor de reduccion
         if (!compact) {
             val mx = g.right + 8 * d
@@ -473,28 +507,146 @@ class DynView(ctx: Context) : View(ctx) {
         }
     }
 
-    private var draggingThr = false
+    private var dragH = -1
+    private var lastTapT = 0L; private var lastTapH = -1
+
+    /** Posiciones de los puntos: 0 thr, 1 ratio, 2 knee, 3 makeup, 4 range. */
+    private fun handles(): Array<PointF?> {
+        val arr = arrayOfNulls<PointF>(5)
+        if (isGate) {
+            arr[0] = PointF(px(thrDb), py(thrDb))
+            val xi = (minDb + thrDb) / 2f
+            arr[4] = PointF(px(xi), py(out(xi).coerceAtLeast(minDb)))
+        } else {
+            arr[0] = PointF(px(thrDb), py((out(thrDb) + makeupDb).coerceIn(minDb, 0f)))
+            val xr = thrDb + (0f - thrDb) * 0.7f
+            arr[1] = PointF(px(xr), py((out(xr) + makeupDb).coerceIn(minDb, 0f)))
+            arr[2] = PointF(px(thrDb + kneeDb / 2f), g.bottom - 16 * d)
+            arr[3] = PointF(g.right - 18 * d, py((minDb * 0.55f + makeupDb).coerceIn(minDb, 0f)))
+        }
+        return arr
+    }
+
+    private fun handleLabel(k: Int): String = when (k) {
+        0 -> String.format("THR %.1f dB", thrDb)
+        1 -> if (ratio >= 99f) "RATIO ∞" else String.format("RATIO %.1f:1", ratio)
+        2 -> String.format("KNEE %.0f", kneeDb / 4f)
+        3 -> String.format("GAIN +%.1f", makeupDb)
+        else -> String.format("RANGE %.0f dB", rangeDb)
+    }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (compact || onThreshold == null) return super.onTouchEvent(e)
         layoutG()
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                draggingThr = abs(e.x - px(thrDb)) < 32 * d && e.y in g.top..g.bottom
-                if (draggingThr) parent?.requestDisallowInterceptTouchEvent(true)
-                return draggingThr
+                var best = -1; var bd = 40 * d
+                for ((k, hp) in handles().withIndex()) {
+                    if (hp == null) continue
+                    val dd = kotlin.math.hypot(e.x - hp.x, e.y - hp.y)
+                    if (dd < bd) { bd = dd; best = k }
+                }
+                if (best < 0 && abs(e.x - px(thrDb)) < 28 * d && e.y in g.top..g.bottom) best = 0
+                dragH = best
+                if (best >= 0) {
+                    val now = System.currentTimeMillis()
+                    if (best == lastTapH && now - lastTapT < 320) { onReset?.invoke(best); lastTapH = -1 } else { lastTapH = best; lastTapT = now }
+                    parent?.requestDisallowInterceptTouchEvent(true); invalidate()
+                }
+                return best >= 0
             }
-            MotionEvent.ACTION_MOVE -> if (draggingThr) {
-                thrDb = dbOfX(e.x).coerceIn(minDb, 0f)
-                onThreshold?.invoke(thrDb)
+            MotionEvent.ACTION_MOVE -> if (dragH >= 0) {
+                when (dragH) {
+                    0 -> { thrDb = dbOfX(e.x).coerceIn(minDb, 0f); onThreshold?.invoke(thrDb) }
+                    1 -> {
+                        val xr = thrDb + (0f - thrDb) * 0.7f
+                        val outDb = dbOfY(e.y) - makeupDb
+                        val num = xr - thrDb
+                        val den = (outDb - thrDb).coerceAtLeast(0.01f)
+                        val want = (num / den).coerceIn(1.1f, 100f)
+                        var bi = 0; var bdist = Float.MAX_VALUE
+                        for ((k, rv) in Conv.RATIO_VALUES.withIndex()) { val dd = abs(ln(rv) - ln(want)); if (dd < bdist) { bdist = dd; bi = k } }
+                        ratio = Conv.RATIO_VALUES[bi]; onRatio?.invoke(bi)
+                    }
+                    2 -> { kneeDb = (2f * (dbOfX(e.x) - thrDb)).coerceIn(0f, 20f); kneeDb = (kneeDb / 4f).roundToInt() * 4f; onKnee?.invoke(kneeDb) }
+                    3 -> { makeupDb = (dbOfY(e.y) - minDb * 0.55f).coerceIn(0f, 24f); makeupDb = (makeupDb * 2f).roundToInt() / 2f; onMakeup?.invoke(makeupDb) }
+                    4 -> {
+                        val xi = (minDb + thrDb) / 2f
+                        rangeDb = (xi - dbOfY(e.y)).coerceIn(3f, 60f); onRange?.invoke(rangeDb)
+                    }
+                }
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                draggingThr = false
+                dragH = -1
                 parent?.requestDisallowInterceptTouchEvent(false)
+                invalidate()
                 return true
             }
+        }
+        return true
+    }
+
+    private fun dbOfY(y: Float) = minDb + (-minDb) * ((g.bottom - y) / g.height())
+}
+
+/** Envolvente de tiempos (attack / hold / release) que se arrastra con el dedo. */
+class EnvView(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+    var accent = Color.parseColor("#3DDC84")
+    var attack = 0.1f; var hold = 0.2f; var release = 0.4f
+    var showHold = true
+    var labels: (Int, Float) -> String = { _, v -> String.format("%.2f", v) }
+    var onChange: ((Int, Float) -> Unit)? = null
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val t = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val r = RectF()
+    private var drag = -1
+    val isDragging get() = drag >= 0
+    private fun seg() = width - 40 * d
+    private fun xA() = 20 * d + seg() * 0.28f * attack.coerceIn(0.02f, 1f)
+    private fun xH() = xA() + (if (showHold) seg() * 0.28f * hold.coerceIn(0.02f, 1f) else seg() * 0.08f)
+    private fun xR() = xH() + seg() * 0.42f * release.coerceIn(0.02f, 1f)
+    override fun onDraw(c: Canvas) {
+        val top = 22 * d; val bot = height - 10 * d
+        p.color = 0xFF0E1116.toInt(); r.set(0f, 0f, width.toFloat(), height.toFloat()); c.drawRoundRect(r, 10 * d, 10 * d, p)
+        val path = Path()
+        path.moveTo(10 * d, bot); path.lineTo(20 * d, bot); path.lineTo(xA(), top); path.lineTo(xH(), top); path.lineTo(xR(), bot); path.lineTo(width - 10 * d, bot)
+        val fill = Path(path); fill.close()
+        p.color = (accent and 0x00FFFFFF) or 0x22000000; c.drawPath(fill, p)
+        p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = accent; c.drawPath(path, p); p.style = Paint.Style.FILL
+        val pts = if (showHold) listOf(0 to PointF(xA(), top), 1 to PointF(xH(), top), 2 to PointF(xR(), bot)) else listOf(0 to PointF(xA(), top), 2 to PointF(xR(), bot))
+        t.textSize = 11 * d
+        for ((k, pt) in pts) {
+            p.color = (accent and 0x00FFFFFF) or (if (drag == k) 0x88000000.toInt() else 0x44000000); c.drawCircle(pt.x, pt.y, 12 * d, p)
+            p.color = Color.WHITE; c.drawCircle(pt.x, pt.y, 6 * d, p)
+            val name = when (k) { 0 -> "ATTACK"; 1 -> "HOLD"; else -> "RELEASE" }
+            val v = when (k) { 0 -> attack; 1 -> hold; else -> release }
+            t.color = Color.WHITE
+            val ly = if (k == 2) pt.y - 16 * d else pt.y + 26 * d
+            c.drawText("$name ${labels(k, v)}", pt.x.coerceIn(50 * d, width - 50 * d), ly.coerceIn(14 * d, height - 4f * d), t)
+        }
+    }
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val c = listOf(0 to xA(), 1 to xH(), 2 to xR()).filter { showHold || it.first != 1 }
+                drag = c.minByOrNull { abs(it.second - e.x) }?.takeIf { abs(it.second - e.x) < 44 * d }?.first ?: -1
+                if (drag >= 0) parent?.requestDisallowInterceptTouchEvent(true)
+                invalidate(); return drag >= 0
+            }
+            MotionEvent.ACTION_MOVE -> if (drag >= 0) {
+                val s = seg()
+                when (drag) {
+                    0 -> attack = ((e.x - 20 * d) / (s * 0.28f)).coerceIn(0f, 1f)
+                    1 -> hold = ((e.x - xA()) / (s * 0.28f)).coerceIn(0f, 1f)
+                    2 -> release = ((e.x - xH()) / (s * 0.42f)).coerceIn(0f, 1f)
+                }
+                onChange?.invoke(drag, when (drag) { 0 -> attack; 1 -> hold; else -> release })
+                invalidate(); return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { drag = -1; parent?.requestDisallowInterceptTouchEvent(false); invalidate() }
         }
         return true
     }

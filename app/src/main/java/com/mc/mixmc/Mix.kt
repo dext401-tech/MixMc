@@ -150,8 +150,15 @@ object Mix {
 
     fun stripColor(s: Strip): Int =
         if (s.appColor in PALETTE.indices) PALETTE[s.appColor]
-        else if (s.kind == Kind.FXR) 0xFFF07828.toInt()
+        else if (s.kind == Kind.FXR && s.color % 8 == 0) 0xFFF07828.toInt()
         else XR_COLORS[(s.color % 16) % 8]
+
+    /** Color (para pantalla) de cada uno de los 16 colores de la XR18; 8-15 son los invertidos. */
+    fun xrColor(i: Int): Int = XR_COLORS[(i % 16) % 8]
+    val XR_NAMES = arrayOf("Sin color", "Rojo", "Verde", "Amarillo", "Azul", "Magenta", "Cian", "Blanco")
+    /** Canales cuyo color de la app se quito porque alguien cambio el color en la consola. */
+    val colorCleared = ArrayList<Int>()
+    private var prevVal: Any? = null
 
     /** Icono por defecto: los retornos de efecto traen su FX RET. */
     fun defaultIcon(s: Strip) = if (s.kind == Kind.FXR) "fxret${s.num}" else ""
@@ -178,6 +185,10 @@ object Mix {
     val fxType = IntArray(4) { -1 }
     /** Tamano de los iconos de canal: 0.8 chico, 1 normal, 1.5 grande, 2 extra grande. */
     var iconScale = 1f
+    /** Que tan lento va el fader en modo Fino (2, 4 u 8 veces). */
+    var fineFactor = 4f
+    /** Tinte del color del canal al abrirlo: 0.11 tenue, 0.2 medio, 0 apagado. */
+    var ovTint = 0.11f
     val fxPar = Array(4) { FloatArray(64) }
     val fxL = FloatArray(4) { -90f }
     val fxR = FloatArray(4) { -90f }
@@ -308,6 +319,7 @@ object Mix {
         if (m.args.isEmpty()) return false
         val v = m.args[0]
         if (v is ByteArray) return false
+        prevVal = cache[a]
         if (!a.startsWith("/-") && !a.startsWith("/meters") && a != "/xinfo" && a != "/status") cache[a] = v
         val p = a.split("/")
         if (p.size < 3) return false
@@ -405,7 +417,11 @@ object Mix {
             }
             "config" -> {
                 if (rest[1] == "name") s.name = v.toString()
-                if (rest[1] == "color") s.color = v.toI()
+                if (rest[1] == "color") {
+                    val nv = v.toI()
+                    if (prevVal != null && prevVal.toI() != nv && s.appColor >= 0) { s.appColor = -1; colorCleared.add(s.id) }
+                    s.color = nv
+                }
             }
             "eq" -> {
                 if (rest[1] == "on") s.eqOn = v.toI() != 0

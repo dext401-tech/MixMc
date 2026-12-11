@@ -302,11 +302,18 @@ class IconCell(ctx: Context, val key: String, private val label: String) : View(
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val t = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; color = Color.parseColor("#C8CED8") }
     var selectedCell = false
+    var bgColor: Int? = null
 
     override fun onDraw(c: Canvas) {
         p.style = Paint.Style.FILL
-        p.color = if (selectedCell) Color.parseColor("#2E5C3C") else Color.parseColor("#1C2029")
+        p.color = bgColor ?: if (selectedCell) Color.parseColor("#2E5C3C") else Color.parseColor("#1C2029")
         c.drawRoundRect(2 * d, 2 * d, width - 2 * d, height - 2 * d, 10 * d, 10 * d, p)
+        if (label.isEmpty()) {
+            if (key.isEmpty()) { t.textSize = 20 * d; c.drawText("+", width / 2f, height / 2f + 7 * d, t); return }
+            Icons.draw(c, key, width / 2f, height / 2f, minOf(width.toFloat(), height.toFloat()) * 0.82f, Color.WHITE, p)
+            if (selectedCell) { p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = Color.WHITE; c.drawRoundRect(2 * d, 2 * d, width - 2 * d, height - 2 * d, 10 * d, 10 * d, p); p.style = Paint.Style.FILL }
+            return
+        }
         val s = minOf(width.toFloat(), height - 20 * d) * 0.62f
         Icons.draw(c, key, width / 2f, (height - 16 * d) / 2f + 2 * d, s, Color.WHITE, p)
         t.textSize = 10.5f * d
