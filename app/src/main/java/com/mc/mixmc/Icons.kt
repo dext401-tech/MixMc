@@ -122,14 +122,25 @@ object Icons {
                 oval(1f, 3f, 9f, 5f); oval(15f, 3f, 23f, 5f)
             }
             "acordeon" -> {
-                rect(2.5f, 5f, 7.5f, 19f, 1.2f); rect(16.5f, 5f, 21.5f, 19f, 1.2f)
-                path.reset(); path.moveTo(x(7.5f), y(5f))
-                var yy = 5f; var right = true
-                while (yy < 19f) { yy += 2f; path.lineTo(x(if (right) 12f else 7.5f), y(yy - 1f)); path.lineTo(x(if (right) 16.5f else 12f), y(yy)); right = !right }
-                path.reset()
-                for (k in 0..6) { val yk = 5f + k * 2.33f; line(7.5f, yk, 16.5f, yk) }
-                for (k in 0..3) circle(5f, 7.5f + k * 3f, 0.8f, true)
-                for (k in 0..3) rect(18f, 6.5f + k * 3f, 20.5f, 8f + k * 3f, 0.3f, true)
+                // Acordeon de botones (diatonico): agudos con 3 filas, rejilla, fuelle y bajos con 2 filas
+                p.strokeWidth = 1.3f * u
+                rect(1f, 5.2f, 7.4f, 18.8f, 1.4f)
+                for (bx in floatArrayOf(2.85f, 4.2f, 5.55f)) for (k in 0..4) circle(bx, 7.4f + k * 2.3f, 0.55f, true)
+                rect(7.4f, 5.8f, 8.8f, 18.2f, 0.4f, true)
+                val n = 5; val lft = 8.8f; val rgt = 16.8f; val tp = 4.4f; val bt = 19.6f; val st = (rgt - lft) / n
+                p.strokeWidth = 1.1f * u
+                path.reset(); path.moveTo(x(lft), y(tp + 0.9f))
+                for (k in 0 until n) { path.lineTo(x(lft + k * st + st / 2), y(tp)); path.lineTo(x(lft + (k + 1) * st), y(tp + 0.9f)) }
+                c.drawPath(path, p)
+                path.reset(); path.moveTo(x(lft), y(bt - 0.9f))
+                for (k in 0 until n) { path.lineTo(x(lft + k * st + st / 2), y(bt)); path.lineTo(x(lft + (k + 1) * st), y(bt - 0.9f)) }
+                c.drawPath(path, p)
+                p.strokeWidth = 0.7f * u
+                for (k in 0..n) { val xx = lft + k * st; line(xx, tp + 0.9f, xx, bt - 0.9f) }
+                p.strokeWidth = 1.3f * u
+                rect(16.8f, 6.2f, 23f, 17.8f, 1.4f)
+                for (bx in floatArrayOf(19.1f, 20.7f)) for (k in 0..3) circle(bx, 8.4f + k * 2.3f, 0.55f, true)
+                rect(3f, 3.6f, 5.4f, 5.2f, 0.4f, true)
             }
             "bajosexto" -> guitar(16f, 6.2f, 4.2f, 1.8f, "6")
             "bajoquinto" -> guitar(16f, 6.2f, 4.2f, 1.8f, "5")
