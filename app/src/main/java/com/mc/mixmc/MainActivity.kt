@@ -2910,7 +2910,7 @@ class MainActivity : Activity() {
         val gh = HistoryView(this).apply { accent = ovAcc }
         g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 40)).apply { topMargin = px(4) })
         bindDyn(s, gg, gh, true)
-        g.addView(envFor(s, "gate"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 50)).apply { topMargin = px(4) })
+        if (isTablet) g.addView(envFor(s, "gate"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(78)).apply { topMargin = px(4) })
 
         val k = box(content, null, if (isTablet) 1.3f else 1f)
         val r1 = krow(k)
@@ -3129,7 +3129,7 @@ class MainActivity : Activity() {
         val ch = HistoryView(this).apply { accent = ovAcc }
         c.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 40)).apply { topMargin = px(4) })
         bindDyn(s, cg, ch, false)
-        c.addView(envFor(s, "dyn"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 50)).apply { topMargin = px(4) })
+        if (isTablet) c.addView(envFor(s, "dyn"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(78)).apply { topMargin = px(4) })
 
         val k = box(content, null, if (isTablet) 1.35f else 1f)
         val r1 = krow(k)
