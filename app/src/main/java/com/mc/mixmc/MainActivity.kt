@@ -2397,6 +2397,7 @@ class MainActivity : Activity() {
         val k = KnobView(this)
         k.label = name; k.format = fmt; k.steps = steps; k.maxStep = maxStep
         k.accent = ovAcc
+        if (!isTablet && (ovTab == 3 || ovTab == 5)) k.maxRadiusDp = 19f
         k.onChange = { v -> set(v) }
         k.onDoubleTap = { showValueBar(name, get, set, fmt, steps, maxStep, def ?: knobDefault(name)) }
         row.addView(k, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
@@ -2890,7 +2891,7 @@ class MainActivity : Activity() {
 
     private fun pageGate(s: Strip, content: LinearLayout) {
         val b = s.base
-        val g = box(content, "Gate", 1.3f)
+        val g = box(content, "Gate", if (isTablet) 1.3f else 2.1f)
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         g.addView(top)
         addCycle(top, "GATE OFF", "GATE ON", { if (s.gateOn) 1 else 0 }, { i -> s.gateOn = i == 1; sendI("$b/gate/on", i) })
@@ -2907,11 +2908,11 @@ class MainActivity : Activity() {
         }
         g.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val gh = HistoryView(this).apply { accent = ovAcc }
-        g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
+        g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 40)).apply { topMargin = px(4) })
         bindDyn(s, gg, gh, true)
-        g.addView(envFor(s, "gate"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 62)).apply { topMargin = px(4) })
+        g.addView(envFor(s, "gate"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 50)).apply { topMargin = px(4) })
 
-        val k = box(content, null, 1.3f)
+        val k = box(content, null, if (isTablet) 1.3f else 1f)
         val r1 = krow(k)
         addKnob(r1, "Attack", { cf("$b/gate/attack") }, { v -> sendF("$b/gate/attack", v) }, { msText(120f * it) })
         addKnob(r1, "Hold", { cf("$b/gate/hold") }, { v -> sendF("$b/gate/hold", v) }, { msText(holdMs(it)) })
@@ -3103,7 +3104,7 @@ class MainActivity : Activity() {
 
     private fun pageComp(s: Strip, content: LinearLayout) {
         val b = s.base
-        val c = box(content, "Compresor", 1.3f)
+        val c = box(content, "Compresor", if (isTablet) 1.3f else 2.1f)
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         c.addView(top)
         addCycle(top, "COMP OFF", "COMP ON", { if (s.dynOn) 1 else 0 }, { i -> s.dynOn = i == 1; sendI("$b/dyn/on", i) })
@@ -3126,11 +3127,11 @@ class MainActivity : Activity() {
         }
         c.addView(cg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         val ch = HistoryView(this).apply { accent = ovAcc }
-        c.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 62)).apply { topMargin = px(4) })
+        c.addView(ch, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 40)).apply { topMargin = px(4) })
         bindDyn(s, cg, ch, false)
-        c.addView(envFor(s, "dyn"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 62)).apply { topMargin = px(4) })
+        c.addView(envFor(s, "dyn"), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 78 else 50)).apply { topMargin = px(4) })
 
-        val k = box(content, null, 1.35f)
+        val k = box(content, null, if (isTablet) 1.35f else 1f)
         val r1 = krow(k)
         addKnob(r1, "Attack", { cf("$b/dyn/attack") }, { v -> sendF("$b/dyn/attack", v) }, { msText(120f * it) })
         addKnob(r1, "Hold", { cf("$b/dyn/hold") }, { v -> sendF("$b/dyn/hold", v) }, { msText(holdMs(it)) })

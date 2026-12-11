@@ -390,9 +390,16 @@ class DynView(ctx: Context) : View(ctx) {
 
     private fun layoutG() {
         val meterW = if (compact) 0f else 22 * d
-        val s = min(width - meterW - 6 * d, height.toFloat() - 4 * d)
-        val x0 = (width - meterW - s) / 2
-        g.set(x0, (height - s) / 2, x0 + s, (height + s) / 2)
+        val avW = width - meterW - 6 * d; val avH = height.toFloat() - 4 * d
+        if (compact) {
+            val s = min(avW, avH); val x0 = (width - meterW - s) / 2
+            g.set(x0, (height - s) / 2, x0 + s, (height + s) / 2)
+        } else {
+            // rectangular: aprovecha todo el espacio (max 2:1)
+            val gw = min(avW, avH * 2f); val gh = min(avH, gw * 1.2f)
+            val x0 = (width - meterW - gw) / 2
+            g.set(x0, (height - gh) / 2, x0 + gw, (height + gh) / 2)
+        }
     }
 
     private fun px(db: Float) = g.left + g.width() * ((db - minDb) / -minDb)
@@ -605,11 +612,11 @@ class EnvView(ctx: Context) : View(ctx) {
     private var drag = -1
     val isDragging get() = drag >= 0
     private fun seg() = width - 40 * d
-    private fun xA() = 20 * d + seg() * 0.28f * attack.coerceIn(0.02f, 1f)
-    private fun xH() = xA() + (if (showHold) seg() * 0.28f * hold.coerceIn(0.02f, 1f) else seg() * 0.08f)
-    private fun xR() = xH() + seg() * 0.42f * release.coerceIn(0.02f, 1f)
+    private fun xA() = 20 * d + seg() * 0.26f * (0.12f + 0.88f * attack.coerceIn(0f, 1f))
+    private fun xH() = xA() + (if (showHold) seg() * 0.26f * (0.12f + 0.88f * hold.coerceIn(0f, 1f)) else seg() * 0.06f)
+    private fun xR() = xH() + seg() * 0.42f * (0.12f + 0.88f * release.coerceIn(0f, 1f))
     override fun onDraw(c: Canvas) {
-        val top = 22 * d; val bot = height - 10 * d
+        val top = 22 * d; val bot = height - 8 * d
         p.color = 0xFF0E1116.toInt(); r.set(0f, 0f, width.toFloat(), height.toFloat()); c.drawRoundRect(r, 10 * d, 10 * d, p)
         val path = Path()
         path.moveTo(10 * d, bot); path.lineTo(20 * d, bot); path.lineTo(xA(), top); path.lineTo(xH(), top); path.lineTo(xR(), bot); path.lineTo(width - 10 * d, bot)
@@ -617,16 +624,23 @@ class EnvView(ctx: Context) : View(ctx) {
         p.color = (accent and 0x00FFFFFF) or 0x22000000; c.drawPath(fill, p)
         p.style = Paint.Style.STROKE; p.strokeWidth = 3 * d; p.color = accent; c.drawPath(path, p); p.style = Paint.Style.FILL
         val pts = if (showHold) listOf(0 to PointF(xA(), top), 1 to PointF(xH(), top), 2 to PointF(xR(), bot)) else listOf(0 to PointF(xA(), top), 2 to PointF(xR(), bot))
-        t.textSize = 11 * d
         for ((k, pt) in pts) {
-            p.color = (accent and 0x00FFFFFF) or (if (drag == k) 0x88000000.toInt() else 0x44000000); c.drawCircle(pt.x, pt.y, 12 * d, p)
-            p.color = Color.WHITE; c.drawCircle(pt.x, pt.y, 6 * d, p)
+            p.color = (accent and 0x00FFFFFF) or (if (drag == k) 0x88000000.toInt() else 0x44000000); c.drawCircle(pt.x, pt.y, 11 * d, p)
+            p.color = Color.WHITE; c.drawCircle(pt.x, pt.y, 5.5f * d, p)
+        }
+        // leyenda arriba: A · H · R con su valor (el que arrastras se resalta)
+        t.textSize = 11 * d; t.textAlign = Paint.Align.LEFT
+        var x = 10 * d
+        for (k in listOf(0, 1, 2)) {
+            if (k == 1 && !showHold) continue
             val name = when (k) { 0 -> "ATTACK"; 1 -> "HOLD"; else -> "RELEASE" }
             val v = when (k) { 0 -> attack; 1 -> hold; else -> release }
-            t.color = Color.WHITE
-            val ly = if (k == 2) pt.y - 16 * d else pt.y + 26 * d
-            c.drawText("$name ${labels(k, v)}", pt.x.coerceIn(50 * d, width - 50 * d), ly.coerceIn(14 * d, height - 4f * d), t)
+            val s = "$name ${labels(k, v)}"
+            t.color = if (drag == k) accent else 0xFFC8CED8.toInt()
+            c.drawText(s, x, 14 * d, t)
+            x += t.measureText(s) + 16 * d
         }
+        t.textAlign = Paint.Align.CENTER
     }
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
@@ -639,9 +653,9 @@ class EnvView(ctx: Context) : View(ctx) {
             MotionEvent.ACTION_MOVE -> if (drag >= 0) {
                 val s = seg()
                 when (drag) {
-                    0 -> attack = ((e.x - 20 * d) / (s * 0.28f)).coerceIn(0f, 1f)
-                    1 -> hold = ((e.x - xA()) / (s * 0.28f)).coerceIn(0f, 1f)
-                    2 -> release = ((e.x - xH()) / (s * 0.42f)).coerceIn(0f, 1f)
+                    0 -> attack = (((e.x - 20 * d) / (s * 0.26f) - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                    1 -> hold = (((e.x - xA()) / (s * 0.26f) - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                    2 -> release = (((e.x - xH()) / (s * 0.42f) - 0.12f) / 0.88f).coerceIn(0f, 1f)
                 }
                 onChange?.invoke(drag, when (drag) { 0 -> attack; 1 -> hold; else -> release })
                 invalidate(); return true
