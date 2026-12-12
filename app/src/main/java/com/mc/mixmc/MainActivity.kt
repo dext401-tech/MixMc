@@ -209,6 +209,11 @@ class MainActivity : Activity() {
             val now = System.currentTimeMillis()
             engine.tick(now)
             tickCount++
+            // Sin conexion: busca la consola cada 3 s por si cambio de IP o de red
+            if (tickCount % 30 == 0 && !client.connected) {
+                client.discover(subnetBroadcast())
+                client.host?.let { client.send("/xinfo") }
+            }
             if (tickCount % 5 == 0) {
                 updateStatus()
                 updateTabAlerts()
@@ -1237,6 +1242,12 @@ class MainActivity : Activity() {
             val model = (m.args.getOrNull(2) as? String) ?: ""
             found[ip] = "$name $model".trim()
             if (ip == client.host?.hostAddress) consoleName = name
+            // Si estamos sin conexion y aparece una consola en otra IP, cambiarse solo a esa
+            else if (!client.connected && onFoundChanged == null) {
+                ui.post {
+                    if (!client.connected && found.size == 1) { connect(ip); toast("Consola encontrada en $ip") }
+                }
+            }
             onFoundChanged?.invoke()
             return
         }
