@@ -1181,8 +1181,23 @@ class MainActivity : Activity() {
     }
 
     fun onMasterHeaderTap() {
-        if (Mix.mode in 7..10) rackUi.open(Mix.mode - 7)
-        else if (Mix.mode in 1..6) renameMix(Mix.mode)
+        val ms = Mix.masterStrip(Mix.mode)
+        queryMaster(ms)
+        openOverview(ms, 0)
+    }
+
+    /** Pide a la consola todo lo de un master (EQ, compresor, insert, nombre...). */
+    private fun queryMaster(s: Strip) {
+        val b = s.base
+        val l = arrayListOf("$b/config/name", "$b/config/color", "$b/mix/fader", "$b/mix/on")
+        if (s.kind != Kind.FXS) {
+            l.add("$b/eq/on")
+            for (i in 1..6) for (k in listOf("type", "f", "g", "q")) l.add("$b/eq/$i/$k")
+            for (k in listOf("on", "thr", "ratio", "knee", "mgain", "attack", "hold", "release", "mix", "auto", "mode", "det", "env", "filter/on", "filter/f", "filter/type"))
+                l.add("$b/dyn/$k")
+            l.add("$b/insert/on"); l.add("$b/insert/fxslot")
+        }
+        client.queryBatch(l)
     }
 
     fun saveStripW(v: Float) = prefs.edit().putFloat(if (isTablet) "stripW_t" else "stripW_p", v).apply()
@@ -2279,7 +2294,12 @@ class MainActivity : Activity() {
     private val tabNames = arrayOf("Resumen", "Config", "Ins", "Gate", "EQ", "Comp", "Envíos", "LR")
     private val tapNames = listOf("IN", "Pre EQ", "Post EQ", "Pre", "Post", "Grp")
 
-    private fun tabsFor(s: Strip): List<Int> = if (s.kind == Kind.CH) (0..7).toList() else listOf(0, 4, 6, 7)
+    private fun tabsFor(s: Strip): List<Int> = when (s.kind) {
+        Kind.CH -> (0..7).toList()
+        Kind.BUS, Kind.MAIN -> listOf(0, 2, 4, 5)
+        Kind.FXS -> listOf(0)
+        else -> listOf(0, 4, 6, 7)
+    }
 
     private fun cf(a: String, def: Float = 0f): Float = Mix.cache[a]?.toF() ?: def
     private fun ci(a: String, def: Int = 0): Int = Mix.cache[a]?.toI() ?: def
@@ -2330,6 +2350,11 @@ class MainActivity : Activity() {
     }
 
     private fun stepStrip(s: Strip, dir: Int) {
+        if (s.isMaster) {
+            val i = Mix.masters.indexOf(s)
+            val nx = Mix.masters[(i + dir + Mix.masters.size) % Mix.masters.size]
+            queryMaster(nx); openOverview(nx); return
+        }
         val n = Mix.strips.size
         val next = Mix.strips[(Mix.strips.indexOf(s) + dir + n) % n]
         openOverview(next)
@@ -2774,7 +2799,7 @@ class MainActivity : Activity() {
         }
         body.addView(fc, LinearLayout.LayoutParams(px(if (isTablet) 130 else 108), ViewGroup.LayoutParams.MATCH_PARENT).apply { setMargins(px(3), px(4), 0, 0) })
         fc.addView(TextView(this).apply {
-            text = "LR"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(ovAcc); gravity = Gravity.CENTER
+            text = if (s.isMaster) s.shortLabel else "LR"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(ovAcc); gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val mute = chip("MUTE") { toggleMute(s); refreshOverview() }
         val solo = chip("SOLO") { toggleSolo(s); refreshOverview() }
@@ -2818,6 +2843,20 @@ class MainActivity : Activity() {
             bindDyn(s, gg, null, true)
         }
 
+        if (s.kind == Kind.FXS) {
+            val fx = box(content, "EFECTO ${s.num}", 1f)
+            fx.addView(label("Este es el envío al efecto ${s.num}. El fader de la derecha controla cuánto mandas en total al rack.", 14f, Color.WHITE))
+            fx.addView(fullW(chip("🎛  Abrir Rack FX ${s.num}", ovAcc, onAcc()) { closeOverview(); rackUi.open(s.num - 1) }))
+            fx.addView(fullW(chip("✎  Cambiar nombre") { renameMix(6 + s.num) }))
+            return
+        }
+        if (s.kind == Kind.BUS || s.kind == Kind.MAIN) {
+            val nm = box(content, s.shortLabel, 0.7f)
+            nm.addView(label(if (s.kind == Kind.MAIN) "Salida principal" else "Mezcla de monitor ${s.num}", 13f, cMuted))
+            if (s.kind == Kind.BUS) nm.addView(fullW(chip("✎  Nombre") { renameMix(s.num) }))
+            addToggle(nm, "Comp", { s.dynOn }, { v -> s.dynOn = v; sendI("${s.base}/dyn/on", if (v) 1 else 0) })
+            addToggle(nm, "Insert", { ci("${s.base}/insert/on") == 1 }, { v -> sendI("${s.base}/insert/on", if (v) 1 else 0) })
+        }
         val ec = box(content, "EQ", 1.1f) { setOvTab(4) }
         addToggle(ec, "EQ", { s.eqOn }, { v -> s.eqOn = v; sendI("${s.base}/eq/on", if (v) 1 else 0) })
         val eq = EqView(this)
@@ -2834,7 +2873,7 @@ class MainActivity : Activity() {
         ec.addView(eq, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         ovEq = eq
 
-        if (isCh) {
+        if (isCh || s.kind == Kind.BUS || s.kind == Kind.MAIN) {
             val cc = box(content, "COMP", 1.1f) { setOvTab(5) }
             addToggle(cc, "Comp", { s.dynOn }, { v -> s.dynOn = v; sendI("${s.base}/dyn/on", if (v) 1 else 0) })
             val cg = DynView(this).apply { isGate = false; compact = true; accent = ovAcc }
@@ -2843,6 +2882,7 @@ class MainActivity : Activity() {
             bindDyn(s, cg, null, false)
         }
 
+        if (s.isMaster) return
         val sc = box(content, "ENVÍOS", 1.5f) { setOvTab(6) }
         for (k in 0 until s.sendCount()) {
             val sl = HSlider(this)
@@ -3067,7 +3107,7 @@ class MainActivity : Activity() {
 
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         center.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 108 else 88)))
-        val order = if (isCh) listOf(-1, 0, 1, 2, 3) else listOf(0, 1, 2, 3)
+        val order = if (isCh) listOf(-1, 0, 1, 2, 3) else s.bands.indices.toList()
         fun stepBand(dir: Int) {
             val i = order.indexOf(ovBand).coerceAtLeast(0)
             ovBand = order[(i + dir + order.size) % order.size]
@@ -3075,7 +3115,7 @@ class MainActivity : Activity() {
         }
         bar.addView(chip("◀") { stepBand(-1) })
 
-        fun band() = s.bands[ovBand.coerceIn(0, 3)]
+        fun band() = s.bands[ovBand.coerceIn(0, s.bands.size - 1)]
         // Controles de banda
         val bandCtl = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         bar.addView(bandCtl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
@@ -3088,15 +3128,15 @@ class MainActivity : Activity() {
         }
         val knobs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bandCtl.addView(knobs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        addKnob(knobs, "Freq", { band().f }, { v -> band().f = v; sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/f", v); eq.invalidate() },
+        addKnob(knobs, "Freq", { band().f }, { v -> band().f = v; sendF("$b/eq/${ovBand.coerceIn(0, s.bands.size - 1) + 1}/f", v); eq.invalidate() },
             { Conv.freqText(Conv.eqFreq(it)) }, maxStep = 0.008f)
-        addKnob(knobs, "Q", { band().q }, { v -> band().q = v; sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/q", v); eq.invalidate() },
+        addKnob(knobs, "Q", { band().q }, { v -> band().q = v; sendF("$b/eq/${ovBand.coerceIn(0, s.bands.size - 1) + 1}/q", v); eq.invalidate() },
             { String.format("%.1f", Conv.eqQ(it)) }, maxStep = 0.015f)
-        addKnob(knobs, "Gain", { band().g }, { v -> band().g = v; sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/g", v); eq.invalidate() },
+        addKnob(knobs, "Gain", { band().g }, { v -> band().g = v; sendF("$b/eq/${ovBand.coerceIn(0, s.bands.size - 1) + 1}/g", v); eq.invalidate() },
             { val t = band().type; if (t == 0 || t == 5) "—" else String.format("%+.1f dB", Conv.eqGain(it)) }, maxStep = 1f / 60f)
         bandCtl.addView(chip("0 dB") {
             band().g = Conv.eqGainF(0f)
-            sendF("$b/eq/${ovBand.coerceIn(0, 3) + 1}/g", band().g)
+            sendF("$b/eq/${ovBand.coerceIn(0, s.bands.size - 1) + 1}/g", band().g)
             refreshOverview()
         })
 
@@ -3125,8 +3165,9 @@ class MainActivity : Activity() {
 
     private fun eqBandColor(i: Int) = intArrayOf(
         Color.parseColor("#22C7C7"), Color.parseColor("#D84BD8"),
-        Color.parseColor("#E3D23A"), Color.parseColor("#FF9A2E")
-    )[i.coerceIn(0, 3)]
+        Color.parseColor("#E3D23A"), Color.parseColor("#FF9A2E"),
+        Color.parseColor("#4FA3FF"), Color.parseColor("#7BE36A")
+    )[i.coerceIn(0, 5)]
 
     // ---- Compresor
 

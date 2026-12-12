@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.max
 
-enum class Kind { CH, AUX, FXR }
+enum class Kind { CH, AUX, FXR, BUS, MAIN, FXS }
 
 class Band(var type: Int = 2, var f: Float = 0.5f, var g: Float = 0.5f, var q: Float = 0.5f)
 
@@ -23,7 +23,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
     var gain = 0f
     var phantom = false
     var eqOn = true
-    val bands = Array(4) { Band(f = Conv.eqFreqF(DEF4[it]), q = Conv.eqQF(2f)) }
+    val bands = if (kind == Kind.BUS || kind == Kind.MAIN) Array(6) { Band(f = Conv.eqFreqF(DEF6[it]), q = Conv.eqQF(2f)) }
+                else Array(4) { Band(f = Conv.eqFreqF(DEF4[it]), q = Conv.eqQF(2f)) }
+    val isMaster get() = kind == Kind.BUS || kind == Kind.MAIN || kind == Kind.FXS
     var dynOn = false
     var dynThr = 1f
     var dynRatio = 3
@@ -63,6 +65,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
             Kind.CH -> String.format("/ch/%02d", num)
             Kind.AUX -> "/rtn/aux"
             Kind.FXR -> "/rtn/$num"
+            Kind.BUS -> "/bus/$num"
+            Kind.MAIN -> "/lr"
+            Kind.FXS -> "/fxsend/$num"
         }
 
     val shortLabel: String
@@ -70,6 +75,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
             Kind.CH -> "CH $num"
             Kind.AUX -> "AUX"
             Kind.FXR -> "FX RET $num"
+            Kind.BUS -> "MON $num"
+            Kind.MAIN -> "LR"
+            Kind.FXS -> "FX $num"
         }
 
     val display: String
@@ -77,6 +85,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
             Kind.CH -> "CH $num"
             Kind.AUX -> "Aux"
             Kind.FXR -> "FX RET $num"
+            Kind.BUS -> "MON $num"
+            Kind.MAIN -> "LR"
+            Kind.FXS -> "FX $num"
         }
 
     val soloIdx: Int
@@ -84,6 +95,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
             Kind.CH -> num
             Kind.AUX -> 17
             Kind.FXR -> 17 + num
+            Kind.FXS -> 21 + num
+            Kind.BUS -> 25 + num
+            Kind.MAIN -> 32
         }
 
     /** Posicion de la fuente en la lista del RTA / medidores (CH1 = 0). */
@@ -92,6 +106,9 @@ class Strip(val kind: Kind, val num: Int, val id: Int) {
             Kind.CH -> num - 1
             Kind.AUX -> 16
             Kind.FXR -> 18 + (num - 1) * 2
+            Kind.FXS -> 32 + (num - 1)
+            Kind.BUS -> 26 + (num - 1)
+            Kind.MAIN -> 36
         }
 
     fun sendCount() = if (kind == Kind.FXR) 6 else 10
@@ -182,6 +199,9 @@ object Mix {
     /** Todos los parametros recibidos (para respaldo). */
     val cache = LinkedHashMap<String, Any>()
     // Rack de efectos: tipo cargado en cada FX 1-4 y sus parametros (normalizado, o indice si es lista)
+    /** Canales master con vista propia: LR (0), MON 1-6 (1-6), FX 1-4 (7-10). Mismo indice que Mix.mode. */
+    val masters: List<Strip> = listOf(Strip(Kind.MAIN, 0, 200)) + (1..6).map { Strip(Kind.BUS, it, 200 + it) } + (1..4).map { Strip(Kind.FXS, it, 206 + it) }
+    fun masterStrip(mode: Int): Strip = masters[mode.coerceIn(0, 10)]
     val fxType = IntArray(4) { -1 }
     /** Tamano de los iconos de canal: 0.8 chico, 1 normal, 1.5 grande, 2 extra grande. */
     var iconScale = 1f
@@ -206,16 +226,19 @@ object Mix {
     }
 
     fun stripValue(s: Strip): Float =
-        if (gainMode) (if (s.kind == Kind.CH) s.gain else 0f)
+        if (s.isMaster) s.fader
+        else if (gainMode) (if (s.kind == Kind.CH) s.gain else 0f)
         else if (mode == 0) s.fader else if (mode - 1 < s.sendCount()) s.sends[mode - 1] else 0f
 
     fun stripAddr(s: Strip): String? =
-        if (gainMode) (if (s.kind == Kind.CH) String.format("/headamp/%02d/gain", s.num) else null)
+        if (s.isMaster) "${s.base}/mix/fader"
+        else if (gainMode) (if (s.kind == Kind.CH) String.format("/headamp/%02d/gain", s.num) else null)
         else if (mode == 0) "${s.base}/mix/fader"
         else if (mode - 1 < s.sendCount()) String.format("%s/mix/%02d/level", s.base, mode)
         else null
 
     fun setStripValue(s: Strip, v: Float) {
+        if (s.isMaster) { s.fader = v; return }
         if (gainMode) { if (s.kind == Kind.CH) s.gain = v; return }
         if (mode == 0) s.fader = v else if (mode - 1 < s.sendCount()) s.sends[mode - 1] = v
     }
@@ -292,6 +315,11 @@ object Mix {
             for (k in 0..5) busMeter[k] = db(v[26 + k])
             for (k in 0..3) fxMeter[k] = db(v[32 + k])
             lrMeter = db2(v[36], v[37])
+            val nowM = System.currentTimeMillis()
+            masters[0].meter = lrMeter
+            for (k in 0..5) masters[1 + k].meter = busMeter[k]
+            for (k in 0..3) masters[7 + k].meter = fxMeter[k]
+            for (ms in masters) if (ms.meter >= ms.peakHold || (peakHoldMs > 0 && nowM - ms.peakTime > peakHoldMs)) { ms.peakHold = ms.meter; ms.peakTime = nowM }
             return true
         }
         if (a == "/meters/5") {
@@ -341,13 +369,17 @@ object Mix {
                         if (p[3] == "phantom") strips[n - 1].phantom = v.toI() != 0
                     }
                 }
-                "lr" -> if (p.size > 3 && p[2] == "mix") {
-                    if (p[3] == "fader") lrFader = v.toF()
-                    if (p[3] == "on") lrOn = v.toI() != 0
+                "lr" -> if (p.size > 3) {
+                    applyStrip(masters[0], p.drop(2), v)
+                    if (p[2] == "mix") {
+                        if (p[3] == "fader") lrFader = v.toF()
+                        if (p[3] == "on") lrOn = v.toI() != 0
+                    }
                 }
                 "bus" -> {
                     val n = p[2].toInt()
                     if (n !in 1..6 || p.size < 5) return false
+                    applyStrip(masters[n], p.drop(3), v)
                     when (p[3]) {
                         "mix" -> {
                             if (p[4] == "fader") busFader[n - 1] = v.toF()
@@ -372,6 +404,7 @@ object Mix {
                 "fxsend" -> {
                     val n = p[2].toInt()
                     if (n !in 1..4 || p.size < 5) return false
+                    applyStrip(masters[6 + n], p.drop(3), v)
                     if (p[3] == "mix" && p[4] == "fader") fxFader[n - 1] = v.toF()
                     if (p[3] == "mix" && p[4] == "on") fxOn[n - 1] = v.toI() != 0
                     if (p[3] == "config" && p[4] == "name") fxName[n - 1] = v.toString()
@@ -428,7 +461,7 @@ object Mix {
                 if (rest[1] == "on") s.eqOn = v.toI() != 0
                 else if (rest.size >= 3) {
                     val b = rest[1].toInt()
-                    if (b in 1..4) setBand(s.bands[b - 1], rest[2], v)
+                    if (b in 1..s.bands.size) setBand(s.bands[b - 1], rest[2], v)
                 }
             }
             "dyn" -> when (rest[1]) {
