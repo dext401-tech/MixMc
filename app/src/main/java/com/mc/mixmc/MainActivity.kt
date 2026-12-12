@@ -71,6 +71,60 @@ class MainActivity : Activity() {
     }
 
     private lateinit var statusView: TextView
+    private lateinit var agChip: TextView
+
+    private fun updateAutoGateChip() {
+        val any = AutoGate.anyAuto()
+        agChip.visibility = if (any) View.VISIBLE else View.GONE
+        if (any) {
+            agChip.text = if (AutoGate.playing) "♪ TOCANDO" else "🎤 HABLANDO"
+            setChip(agChip, if (AutoGate.playing) 0xFF214A34.toInt() else 0xFF4A3E14.toInt(), Color.WHITE)
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    /** Ajustes del detector del gate automatico, con niveles en vivo. */
+    private fun showAutoGateDetector() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(16), px(8), px(16), px(8)) }
+        box.addView(label("La banda está tocando cuando al menos estos canales pegan en la zona:", 14f, Color.WHITE))
+        segRow(box, listOf("2", "3", "4", "5", "6").map { "$it canales" }, { AutoGate.minCount == it + 2 }) { AutoGate.minCount = it + 2; AutoGate.save() }
+        box.addView(label("Nivel a partir del cual cuenta como tocando:", 13f, cMuted))
+        val lows = floatArrayOf(-24f, -21f, -18f, -15f, -12f)
+        segRow(box, lows.map { "${it.toInt()} dB" }, { AutoGate.lowDb == lows[it] }) { AutoGate.lowDb = lows[it]; AutoGate.save() }
+        box.addView(label("Regresa a HABLANDO después de:", 13f, cMuted))
+        val holds = floatArrayOf(2f, 4f, 6f, 8f, 12f)
+        segRow(box, holds.map { "${it.toInt()} s" }, { AutoGate.holdSec == holds[it] }) { AutoGate.holdSec = holds[it]; AutoGate.save() }
+        box.addView(label("CANALES QUE CUENTAN COMO INSTRUMENTO (toca para quitar o poner):", 12f, cMuted))
+        val ticks = ArrayList<() -> Unit>()
+        for (s in Mix.strips.filter { it.kind == Kind.CH }) {
+            val r = row().apply { setPadding(px(6), px(4), px(6), px(4)) }
+            val name = label("", 15f, Color.WHITE)
+            r.addView(name, LinearLayout.LayoutParams(px(200), ViewGroup.LayoutParams.WRAP_CONTENT))
+            val bar = object : View(this) {
+                val pp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+                val sm = MeterSmoother()
+                override fun onDraw(c: android.graphics.Canvas) {
+                    MeterStyle.drawHorizontal(c, pp, 0f, height * 0.2f, width.toFloat(), height * 0.8f, sm.step(s.meter), s.peakHold, dp)
+                    val x = width * ((AutoGate.lowDb + 60f) / 60f)
+                    pp.color = cGreen; pp.strokeWidth = 2 * dp; c.drawLine(x, 0f, x, height.toFloat(), pp)
+                    if (sm.animating) postInvalidateOnAnimation()
+                }
+            }
+            r.addView(bar, LinearLayout.LayoutParams(0, px(26), 1f))
+            fun paint() {
+                val auto = AutoGate.isAuto(s); val inst = AutoGate.isInstrument(s)
+                name.text = (if (auto) "AUTO  " else if (inst) "☑  " else "☐  ") + s.display
+                name.setTextColor(if (auto) Color.parseColor("#F5C828") else if (inst) Color.WHITE else cMuted)
+            }
+            r.setOnClickListener { if (!AutoGate.isAuto(s)) { AutoGate.setInstrument(s, !AutoGate.isInstrument(s)); paint() } }
+            paint(); ticks.add { bar.invalidate() }
+            box.addView(r)
+        }
+        val sv = ScrollView(this).apply { addView(box) }
+        val d = dlg().setTitle("Gate automático · detector").setView(sv).setPositiveButton("Listo", null).show()
+        val tk = object : Runnable { override fun run() { if (d.isShowing) { for (t in ticks) t(); ui.postDelayed(this, 100) } } }
+        ui.post(tk)
+    }
     private lateinit var rackUi: FxRackUi
     private lateinit var settingsLayer: FrameLayout
     private lateinit var editLayer: FrameLayout
@@ -124,6 +178,8 @@ class MainActivity : Activity() {
         Mix.zoneLo = prefs.getFloat("zoneLo", -18f)
         Mix.zoneHi = prefs.getFloat("zoneHi", -12f)
         Mix.peakHoldMs = prefs.getInt("peakHoldS", 7) * 1000L
+        AutoGate.load(prefs)
+        AutoGate.send = { a, v -> client.send(a, v) }
         Mix.fineFactor = prefs.getFloat("fineFactor", 4f)
         Mix.ovTint = prefs.getFloat("ovTint", 0.11f)
         Mix.iconScale = prefs.getFloat(if (isTablet) "iconScale_t" else "iconScale_p", if (isTablet) 1.5f else 1f)
@@ -208,7 +264,12 @@ class MainActivity : Activity() {
         override fun run() {
             val now = System.currentTimeMillis()
             engine.tick(now)
+            if (client.connected && AutoGate.tick(now)) {
+                refreshOverview()
+                toast(if (AutoGate.playing) "♪ Banda tocando: gate de voces arriba" else "🎤 Hablando: gate de voces abajo")
+            }
             tickCount++
+            if (tickCount % 5 == 0) updateAutoGateChip()
             // Sin conexion: busca la consola cada 3 s por si cambio de IP o de red
             if (tickCount % 30 == 0 && !client.connected) {
                 client.discover(subnetBroadcast())
@@ -323,6 +384,9 @@ class MainActivity : Activity() {
         fun tb(kind: String, name: String, f: () -> Unit) = TopBtn(this, kind, name, lbl).apply { setOnClickListener { f() } }
         val tlp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(3) } }
         top.addView(tb("picos", "Picos") { for (st in Mix.strips) st.resetPeak(); mixer.invalidate(); refreshOverview() }, tlp())
+        agChip = chip("♪") { toast("Gate automático: ${AutoGate.hotCount} canales tocando (se necesitan ${AutoGate.minCount})") }
+        agChip.visibility = View.GONE
+        top.addView(agChip, tlp())
         lockBtn = chip("🔓") { toggleLock() }
         top.addView(lockBtn, tlp())
         top.addView(tb("fx", "FX") { rackUi.open() }, tlp())
@@ -2500,10 +2564,12 @@ class MainActivity : Activity() {
         val isGain = name == "Gain" && ovTab != 4
         val meter = object : View(this) {
             val mp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            val sm = MeterSmoother()
             override fun onDraw(c: android.graphics.Canvas) {
                 val st = s0 ?: return
                 val top = 16 * dp; val bot = height - 4 * dp
-                MeterStyle.drawHorizontal(c, mp, 0f, top, width.toFloat(), bot, st.meter, st.peakHold, dp)
+                MeterStyle.drawHorizontal(c, mp, 0f, top, width.toFloat(), bot, sm.step(st.meter), st.peakHold, dp)
+                if (sm.animating) postInvalidateOnAnimation()
                 mp.color = 0xFF969EB0.toInt(); mp.textSize = 11 * dp
                 c.drawText(if (isGain) "ENTRADA · zona ideal ${Mix.zoneLo.toInt()} a ${Mix.zoneHi.toInt()} dB" else "NIVEL DEL CANAL", 0f, 11 * dp, mp)
                 if (isGain) {
@@ -2964,10 +3030,14 @@ class MainActivity : Activity() {
         val g = box(content, null, if (isTablet) 1.3f else 2.1f)
         addCycleTop("GATE OFF", "GATE ON", { if (s.gateOn) 1 else 0 }, { i -> s.gateOn = i == 1; sendI("$b/gate/on", i) })
         addCycleTop("KEY OFF", "KEY ON", { ci("$b/gate/filter/on") }, { i -> sendI("$b/gate/filter/on", i) })
+        addCycleTop("AUTO OFF", "AUTO ON", { if (AutoGate.isAuto(s)) 1 else 0 }, { i -> AutoGate.setAuto(s, i == 1); updateAutoGateChip() })
+        ovExtra?.addView(chip("Detector…") { showAutoGateDetector() }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = px(6) })
         val gg = DynView(this).apply {
             isGate = true; accent = ovAcc
             onThreshold = { db -> s.gateThr = Conv.gateThrF(db); sendF("$b/gate/thr", s.gateThr) }
             onRange = { db -> s.gateRange = Conv.gateRangeF(db); sendF("$b/gate/range", s.gateRange) }
+            onAutoPlay = { v -> AutoGate.setPlayDb(s, v) }
+            onAutoTalk = { v -> AutoGate.setTalkDb(s, v) }
             onReset = { k ->
                 if (k == 0) { s.gateThr = 0f; sendF("$b/gate/thr", 0f) }
                 if (k == 4) { s.gateRange = 1f; sendF("$b/gate/range", 1f) }
@@ -2975,6 +3045,12 @@ class MainActivity : Activity() {
             }
         }
         g.addView(gg, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        ovFast.add {
+            val on = AutoGate.isAuto(s)
+            gg.autoPlay = if (on) AutoGate.playDb(s) else null
+            gg.autoTalk = if (on) AutoGate.talkDb(s) else null
+            gg.autoPlaying = AutoGate.playing
+        }
         val gh = HistoryView(this).apply { accent = ovAcc }
         g.addView(gh, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(if (isTablet) 90 else 40)).apply { topMargin = px(4) })
         bindDyn(s, gg, gh, true)

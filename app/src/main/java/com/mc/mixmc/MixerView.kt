@@ -300,7 +300,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         fill.color = 0xCC4CF58A.toInt()
         c.drawRect(xOf(Mix.zoneLo), by0 - 4 * d, xOf(Mix.zoneHi), by0 - 1 * d, fill)
         c.drawRect(xOf(Mix.zoneLo), by1 + 1 * d, xOf(Mix.zoneHi), by1 + 4 * d, fill)
-        MeterStyle.drawHorizontal(c, fill, bx0, by0, bx1, by1, s.meter, s.peakHold, d)
+        MeterStyle.drawHorizontal(c, fill, bx0, by0, bx1, by1, smM("g${s.id}", s.meter), s.peakHold, d)
         text.textAlign = Paint.Align.CENTER; text.textSize = 11 * d; text.color = Color.parseColor("#9AA3B5")
         for (m in intArrayOf(-60, -48, -36, -24, -18, -12, -6, 0)) {
             val x = xOf(m.toFloat())

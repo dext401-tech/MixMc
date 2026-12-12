@@ -245,6 +245,7 @@ class VFader(ctx: Context) : View(ctx) {
     var value = 0f
     var meterDb = -90f
     var peakDb = -120f
+    private val sm = MeterSmoother()
     var accent = Color.parseColor("#3DDC84")
     var onChange: ((Float) -> Unit)? = null
     var dragging = false
@@ -280,7 +281,8 @@ class VFader(ctx: Context) : View(ctx) {
         p.color = (accent and 0x00FFFFFF) or 0x66000000
         c.drawRect(trackX - 3 * d, vy, trackX + 3 * d, bottom, p)
         // Medidor en segmentos
-        MeterStyle.drawVertical(c, p, meterX, top, meterX + 7 * d, bottom, meterDb, peakDb, d)
+        MeterStyle.drawVertical(c, p, meterX, top, meterX + 7 * d, bottom, sm.step(meterDb), peakDb, d)
+        if (sm.animating) postInvalidateOnAnimation()
         // Perilla
         val capW = min(w * 0.5f, 54 * d); val capH = 28 * d
         r.set(trackX - capW / 2, vy - capH / 2, trackX + capW / 2, vy + capH / 2)
@@ -349,6 +351,12 @@ class DynView(ctx: Context) : View(ctx) {
     var onMakeup: ((Float) -> Unit)? = null    // makeup en dB (0-24)
     var onRange: ((Float) -> Unit)? = null     // gate: rango en dB (3-60)
     var onReset: ((Int) -> Unit)? = null       // doble toque en un punto: 0 thr, 1 ratio, 2 knee, 3 makeup, 4 range
+    /** Gate automatico: threshold cuando la banda toca (verde) y cuando hablas (amarillo). */
+    var autoPlay: Float? = null
+    var autoTalk: Float? = null
+    var autoPlaying = false
+    var onAutoPlay: ((Float) -> Unit)? = null
+    var onAutoTalk: ((Float) -> Unit)? = null
 
     private val minDb get() = if (isGate) -80f else -60f
     private val trail = FloatArray(28) { -120f }
@@ -472,11 +480,22 @@ class DynView(ctx: Context) : View(ctx) {
             p.color = col
             c.drawCircle(cx, cy, 6 * d, p)
         }
+        // Lineas del gate automatico
+        if (!compact) for ((k, v) in listOf(5 to autoPlay, 6 to autoTalk)) {
+            if (v == null) continue
+            val col = if (k == 5) 0xFF3DDC84.toInt() else 0xFFF5C828.toInt()
+            val activeNow = (k == 5) == autoPlaying
+            p.style = Paint.Style.STROKE; p.strokeWidth = (if (activeNow) 3f else 1.6f) * d
+            p.color = (col and 0x00FFFFFF) or (if (activeNow) 0xDD000000.toInt() else 0x77000000)
+            c.drawLine(px(v), g.top + 4 * d, px(v), g.bottom - 4 * d, p)
+            p.style = Paint.Style.FILL
+        }
         // Puntos para arrastrar (estilo plugin)
         if (!compact && onThreshold != null) {
             for ((k, hp) in handles().withIndex()) {
                 if (hp == null) continue
                 val act = dragH == k
+                val accent = when (k) { 5 -> 0xFF3DDC84.toInt(); 6 -> 0xFFF5C828.toInt(); else -> this.accent }
                 p.style = Paint.Style.FILL
                 p.color = (accent and 0x00FFFFFF) or (if (act) 0x88000000.toInt() else 0x44000000)
                 c.drawCircle(hp.x, hp.y, (if (act) 17f else 13f) * d, p)
@@ -519,7 +538,9 @@ class DynView(ctx: Context) : View(ctx) {
 
     /** Posiciones de los puntos: 0 thr, 1 ratio, 2 knee, 3 makeup, 4 range. */
     private fun handles(): Array<PointF?> {
-        val arr = arrayOfNulls<PointF>(5)
+        val arr = arrayOfNulls<PointF>(7)
+        autoPlay?.let { arr[5] = PointF(px(it), g.top + 16 * d) }
+        autoTalk?.let { arr[6] = PointF(px(it), g.top + 16 * d) }
         if (isGate) {
             arr[0] = PointF(px(thrDb), py(thrDb))
             val xi = (minDb + thrDb) / 2f
@@ -539,6 +560,8 @@ class DynView(ctx: Context) : View(ctx) {
         1 -> if (ratio >= 99f) "RATIO ∞" else String.format("RATIO %.1f:1", ratio)
         2 -> String.format("KNEE %.0f", kneeDb / 4f)
         3 -> String.format("GAIN +%.1f", makeupDb)
+        5 -> String.format("TOCANDO %.0f dB", autoPlay ?: 0f)
+        6 -> String.format("HABLANDO %.0f dB", autoTalk ?: 0f)
         else -> String.format("RANGE %.0f dB", rangeDb)
     }
 
@@ -581,6 +604,8 @@ class DynView(ctx: Context) : View(ctx) {
                         val xi = (minDb + thrDb) / 2f
                         rangeDb = (xi - dbOfY(e.y)).coerceIn(3f, 60f); onRange?.invoke(rangeDb)
                     }
+                    5 -> { val v = dbOfX(e.x).coerceIn(minDb, 0f).let { kotlin.math.round(it) }; autoPlay = v; onAutoPlay?.invoke(v) }
+                    6 -> { val v = dbOfX(e.x).coerceIn(minDb, 0f).let { kotlin.math.round(it) }; autoTalk = v; onAutoTalk?.invoke(v) }
                 }
                 invalidate()
                 return true
@@ -789,5 +814,21 @@ object MeterStyle {
             }
             c.drawRoundRect(x0 + gap / 2, top, x0 + segW - gap / 2, bottom, 2 * density, 2 * density, p)
         }
+    }
+}
+
+
+/** Suaviza un medidor: sube rapido y baja suave (unos 24 dB/s), calculado por tiempo real. */
+class MeterSmoother {
+    private var v = -90f
+    private var lastNs = 0L
+    var animating = false; private set
+    fun step(target: Float): Float {
+        val ns = System.nanoTime()
+        val dt = if (lastNs == 0L) 0.016f else ((ns - lastNs) / 1e9f).coerceIn(0.001f, 0.1f)
+        lastNs = ns
+        v = if (target >= v) v + (target - v) * kotlin.math.min(1f, dt * 40f) else kotlin.math.max(target, v - 24f * dt)
+        animating = kotlin.math.abs(v - target) > 0.2f && v > -80f
+        return v
     }
 }

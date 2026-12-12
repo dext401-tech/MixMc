@@ -183,8 +183,10 @@ class BigMeterH(ctx: Context) : View(ctx) {
     private val d = ctx.resources.displayMetrics.density
     private val mp = Paint(Paint.ANTI_ALIAS_FLAG)
     var db = -90f; var peak = -90f
+    private val sm = MeterSmoother()
     override fun onDraw(c: Canvas) {
-        MeterStyle.drawHorizontal(c, mp, 0f, 16 * d, width.toFloat(), height - 4 * d, db, peak, d)
+        MeterStyle.drawHorizontal(c, mp, 0f, 16 * d, width.toFloat(), height - 4 * d, sm.step(db), peak, d)
+        if (sm.animating) postInvalidateOnAnimation()
         mp.color = 0xFF969EB0.toInt(); mp.textSize = 11 * d; mp.textAlign = Paint.Align.LEFT
         c.drawText("NIVEL", 0f, 11 * d, mp)
         mp.textAlign = Paint.Align.CENTER
