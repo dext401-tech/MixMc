@@ -107,12 +107,27 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         val n = count.coerceAtLeast(1)
         var sw = (width - 92 * d) / n
         if (sw * 1.3f > 92 * d) sw = width / (n + 1.3f)
-        stripW = sw.coerceIn(26 * d, 170 * d)
+        val newW = sw.coerceIn(26 * d, 170 * d)
         scroller.forceFinished(true)
-        scrollPx = startIdx * stripW
-        clampScroll()
-        invalidate()
+        val fromW = stripW; val fromS = scrollPx
+        stripW = newW
+        val toS = (startIdx * newW).coerceIn(0f, maxScroll())
+        tabAnim?.cancel()
+        if (abs(fromW - newW) < 0.5f && abs(fromS - toS) < 0.5f) { scrollPx = toS; invalidate(); return }
+        tabAnim = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 260
+            interpolator = android.view.animation.DecelerateInterpolator(1.6f)
+            addUpdateListener { a ->
+                val t = a.animatedValue as Float
+                stripW = fromW + (newW - fromW) * t
+                scrollPx = (fromS + (toS - fromS) * t).coerceIn(0f, maxScroll())
+                invalidate()
+            }
+            start()
+        }
     }
+
+    private var tabAnim: android.animation.ValueAnimator? = null
 
     fun scrollToStrip(s: Strip) {
         val idx = visible.indexOf(s)
@@ -151,7 +166,43 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         else -> Color.parseColor("#3DDC84")
     }
 
+    // ---- Animacion suave: medidores con balistica y faders que se deslizan ----
+    private val dispM = HashMap<String, Float>()
+    private val dispF = HashMap<String, Float>()
+    private var lastFrameNs = 0L
+    private var frameDt = 0.016f
+    private var animating = false
+
+    /** Medidor: sube rapido, baja suave (unos 24 dB por segundo), como un medidor de verdad. */
+    private fun smM(key: String, target: Float): Float {
+        val cur = dispM[key] ?: target
+        val n = if (target >= cur) cur + (target - cur) * min(1f, frameDt * 40f)
+        else max(target, cur - 24f * frameDt)
+        dispM[key] = n
+        if (abs(n - target) > 0.2f && n > -80f) animating = true
+        return n
+    }
+
+    /** Fader: si lo mueve otra persona (consola u otra app) se desliza en vez de brincar. */
+    private fun smF(key: String, target: Float, direct: Boolean): Float {
+        if (direct) { dispF[key] = target; return target }
+        val cur = dispF[key] ?: target
+        val n = if (abs(target - cur) < 0.002f) target else cur + (target - cur) * min(1f, frameDt * 14f)
+        dispF[key] = n
+        if (n != target) animating = true
+        return n
+    }
+
     override fun onDraw(c: Canvas) {
+        val ns = System.nanoTime()
+        frameDt = if (lastFrameNs == 0L) 0.016f else ((ns - lastFrameNs) / 1e9f).coerceIn(0.001f, 0.1f)
+        lastFrameNs = ns
+        animating = false
+        drawAll(c)
+        if (animating) postInvalidateOnAnimation()
+    }
+
+    private fun drawAll(c: Canvas) {
         val now = System.currentTimeMillis()
         val mode = Mix.mode
         c.drawColor(if (Mix.gainMode) Color.parseColor("#1F150B") else bgFor(mode))
@@ -481,7 +532,8 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
         val value = Mix.stripValue(s)
         val canSend = Mix.stripAddr(s) != null
         val capCol = if (!s.on) Color.parseColor("#777777") else if (custom && !Mix.gainMode) col else accent
-        drawFader(c, x0, w, if (canSend) value else 0f, s.meter, capCol, true, s.peakHold, Mix.gainMode, if (s.kind == Kind.CH) s else null)
+        val dv = smF("s${s.id}_${Mix.mode}", if (canSend) value else 0f, tMode == FADER && target === s && !onMaster)
+        drawFader(c, x0, w, dv, smM("s${s.id}", s.meter), capCol, true, s.peakHold, Mix.gainMode, if (s.kind == Kind.CH) s else null)
 
         // Valor y etiqueta del canal
         text.color = if (canSend) Color.WHITE else Color.parseColor("#555B66")
@@ -563,7 +615,7 @@ class MixerView(ctx: Context, private val app: MainActivity) : View(ctx) {
             drawButton(c, x0, headerH + gap * 2 + muteH, w, panH, lbl, Color.parseColor("#2E3A55"), Color.WHITE)
         }
         val v = Mix.masterValue()
-        drawFader(c, x0, w, v, Mix.masterMeter(), accent, true)
+        drawFader(c, x0, w, smF("m_${mode}", v, tMode == FADER && onMaster), smM("m_$mode", Mix.masterMeter()), accent, true)
         text.color = Color.WHITE; text.textSize = 12 * d; text.textAlign = Paint.Align.CENTER
         c.drawText(Conv.faderText(v), x0 + w / 2, height - 10 * d, text)
         text.textAlign = Paint.Align.LEFT
